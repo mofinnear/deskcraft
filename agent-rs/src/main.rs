@@ -1,3 +1,4 @@
+mod autostart;
 mod clash_fix;
 mod h264_enc;
 mod mcp;
@@ -94,7 +95,15 @@ struct Args {
     #[arg(long, default_value_t = false)]
     fix_clash: bool,
 
-    /// Preview --fix-clash changes without writing files
+    /// Register OS autostart (Windows schtasks / macOS LaunchAgent / Linux systemd user) and exit
+    #[arg(long, default_value_t = false, conflicts_with = "uninstall_autostart")]
+    install_autostart: bool,
+
+    /// Remove OS autostart registration and exit
+    #[arg(long, default_value_t = false)]
+    uninstall_autostart: bool,
+
+    /// Preview --fix-clash / --install-autostart / --uninstall-autostart changes without writing files
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 }
@@ -1016,6 +1025,35 @@ async fn main() {
             }
             Err(err) => {
                 eprintln!("[DeskCraft ClashFix ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.install_autostart {
+        match autostart::install_autostart(args.port, args.pin.as_deref(), args.dry_run) {
+            Ok(res) => {
+                println!("[DeskCraft Autostart] {}", res.message);
+                if args.dry_run && !res.command_or_content.is_empty() {
+                    println!("{}", res.command_or_content);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("[DeskCraft Autostart ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.uninstall_autostart {
+        match autostart::uninstall_autostart(args.dry_run) {
+            Ok(res) => {
+                println!("[DeskCraft Autostart] {}", res.message);
+                return;
+            }
+            Err(err) => {
+                eprintln!("[DeskCraft Autostart ERROR] {err}");
                 std::process::exit(1);
             }
         }

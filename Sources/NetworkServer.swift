@@ -47,6 +47,106 @@ struct LocalNetworkAddresses {
     }
 }
 
+// MARK: - macOS LaunchAgent Manager (~/Library/LaunchAgents/io.github.mofinnear.deskcraft.plist)
+
+enum LaunchAgentManager {
+    static let label = "io.github.mofinnear.deskcraft"
+    static let defaultExecutablePath = "/Applications/DeskCraft.app/Contents/MacOS/DeskCraft"
+
+    static func defaultPlistURL() -> URL? {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(label).plist", isDirectory: false)
+    }
+
+    private static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
+    static func buildPlist(executablePath: String = defaultExecutablePath) -> String {
+        let escapedExec = xmlEscape(executablePath)
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>Label</key>
+          <string>\(label)</string>
+          <key>ProgramArguments</key>
+          <array>
+            <string>\(escapedExec)</string>
+          </array>
+          <key>RunAtLoad</key>
+          <true/>
+          <key>KeepAlive</key>
+          <dict>
+            <key>Crashed</key>
+            <true/>
+          </dict>
+        </dict>
+        </plist>
+        """
+    }
+
+    static func isEnabled(plistOverride: URL? = nil) -> Bool {
+        guard let url = plistOverride ?? defaultPlistURL() else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    static func setEnabled(
+        _ enabled: Bool,
+        plistOverride: URL? = nil,
+        executablePath: String = defaultExecutablePath
+    ) -> (ok: Bool, message: String) {
+        guard let plistURL = plistOverride ?? defaultPlistURL() else {
+            return (false, "无法定位 ~/Library/LaunchAgents 目录")
+        }
+        let fm = FileManager.default
+        if enabled {
+            do {
+                try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let content = buildPlist(executablePath: executablePath) + "\n"
+                try content.write(to: plistURL, atomically: true, encoding: .utf8)
+                if plistOverride == nil {
+                    runLaunchctl(["enable", "gui/\(getuid())/\(label)"])
+                }
+                return (true, "已开启开机自动启动")
+            } catch {
+                return (false, "写入 LaunchAgent 失败：\(error.localizedDescription)")
+            }
+        } else {
+            if plistOverride == nil {
+                let uid = getuid()
+                runLaunchctl(["bootout", "gui/\(uid)", plistURL.path])
+                runLaunchctl(["disable", "gui/\(uid)/\(label)"])
+            }
+            if fm.fileExists(atPath: plistURL.path) {
+                do {
+                    try fm.removeItem(at: plistURL)
+                } catch {
+                    return (false, "移除 LaunchAgent 失败：\(error.localizedDescription)")
+                }
+            }
+            return (true, "已关闭开机自动启动")
+        }
+    }
+
+    private static func runLaunchctl(_ args: [String]) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = args
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+}
+
 // MARK: - Clash Verge Rev Safe Auto-Configuration (Backup + Idempotent YAML Merge)
 
 enum ClashVergeFixer {
@@ -817,6 +917,9 @@ final class DeskCraftHostServer: @unchecked Sendable {
         let current = Array(peers.values)
         peers.removeAll()
         peerLock.unlock()
+        if current.contains(where: \.isAuthenticated) {
+            RemoteInputInjector.releaseAllModifiers()
+        }
         for p in current { p.close() }
         onPeerCountChanged?(0)
     }
@@ -829,9 +932,13 @@ final class DeskCraftHostServer: @unchecked Sendable {
         peer.onDisconnect = { [weak self] p in
             guard let self else { return }
             self.peerLock.lock()
+            let wasAuthed = p.isAuthenticated
             self.peers.removeValue(forKey: p.id)
             let authedCount = self.peers.values.filter(\.isAuthenticated).count
             self.peerLock.unlock()
+            if wasAuthed {
+                RemoteInputInjector.releaseAllModifiers()
+            }
             self.onPeerCountChanged?(authedCount)
         }
         peerLock.lock()

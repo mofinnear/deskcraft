@@ -986,6 +986,27 @@ enum WebClientHTML {
     sendCtrl({ type: 'input_scroll', x: p.x, y: p.y, deltaX: ev.deltaX * mult, deltaY: ev.deltaY * mult });
   }, { passive: false });
 
+  const pressedModifiers = new Map();
+  const MODIFIER_CODES = new Set([
+    'ShiftLeft', 'ShiftRight',
+    'ControlLeft', 'ControlRight',
+    'AltLeft', 'AltRight',
+    'MetaLeft', 'MetaRight'
+  ]);
+  function releaseRemoteModifiers() {
+    if (!authed || pressedModifiers.size === 0) {
+      pressedModifiers.clear();
+      return;
+    }
+    for (const [code, key] of pressedModifiers.entries()) {
+      sendCtrl({
+        type: 'input_key', isDown: false, key, code,
+        shift: false, ctrl: false, alt: false, meta: false
+      });
+    }
+    pressedModifiers.clear();
+  }
+
   window.addEventListener('keydown', ev => {
     if (ev.key === 'Escape' && activePopover) {
       togglePopover(activePopover);
@@ -993,18 +1014,28 @@ enum WebClientHTML {
     }
     if (!authed || activePopover) return;
     ev.preventDefault();
+    if (MODIFIER_CODES.has(ev.code)) {
+      pressedModifiers.set(ev.code, ev.key);
+    }
     sendCtrl({
       type: 'input_key', isDown: true, key: ev.key, code: ev.code,
       shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey
     });
   });
   window.addEventListener('keyup', ev => {
+    if (MODIFIER_CODES.has(ev.code)) {
+      pressedModifiers.delete(ev.code);
+    }
     if (!authed || activePopover) return;
     ev.preventDefault();
     sendCtrl({
       type: 'input_key', isDown: false, key: ev.key, code: ev.code,
       shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey
     });
+  });
+  window.addEventListener('blur', releaseRemoteModifiers);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) releaseRemoteModifiers();
   });
 
   function togglePopover(kind) {
@@ -1014,6 +1045,7 @@ enum WebClientHTML {
       pop.style.display = 'none';
       return;
     }
+    releaseRemoteModifiers();
     activePopover = kind;
     pop.style.display = 'block';
     if (kind === 'settings') renderSettingsPopover();

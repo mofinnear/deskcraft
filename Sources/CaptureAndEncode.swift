@@ -487,6 +487,88 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
 // MARK: - Remote Input Injector (CGEvent Mouse / Scroll / Keyboard)
 
 enum RemoteInputInjector {
+    private static let modifierLock = NSLock()
+    private static var activeModifierVKs: Set<CGKeyCode> = []
+    private static let metaVKs: [CGKeyCode] = [55, 54]
+    private static let ctrlVKs: [CGKeyCode] = [59, 62]
+    private static let altVKs: [CGKeyCode] = [58, 61]
+    private static let shiftVKs: [CGKeyCode] = [56, 60]
+    static let allModifierVKs: [CGKeyCode] = [55, 54, 59, 62, 58, 61, 56, 60]
+
+    static func syncModifierState(
+        vk: CGKeyCode,
+        isDown: Bool,
+        shift: Bool,
+        ctrl: Bool,
+        alt: Bool,
+        meta: Bool
+    ) -> [CGKeyCode] {
+        modifierLock.lock()
+        defer { modifierLock.unlock() }
+
+        if allModifierVKs.contains(vk) {
+            if isDown {
+                activeModifierVKs.insert(vk)
+            } else {
+                activeModifierVKs.remove(vk)
+            }
+            return []
+        }
+
+        var staleToRelease: [CGKeyCode] = []
+        if !meta {
+            for m in metaVKs where activeModifierVKs.remove(m) != nil {
+                staleToRelease.append(m)
+            }
+        }
+        if !ctrl {
+            for m in ctrlVKs where activeModifierVKs.remove(m) != nil {
+                staleToRelease.append(m)
+            }
+        }
+        if !alt {
+            for m in altVKs where activeModifierVKs.remove(m) != nil {
+                staleToRelease.append(m)
+            }
+        }
+        if !shift {
+            for m in shiftVKs where activeModifierVKs.remove(m) != nil {
+                staleToRelease.append(m)
+            }
+        }
+        return staleToRelease
+    }
+
+    static func activeModifiersSnapshot() -> Set<CGKeyCode> {
+        modifierLock.lock()
+        defer { modifierLock.unlock() }
+        return activeModifierVKs
+    }
+
+    static func clearModifierTracking() {
+        modifierLock.lock()
+        activeModifierVKs.removeAll()
+        modifierLock.unlock()
+    }
+
+    static func releaseAllModifiers() {
+        modifierLock.lock()
+        var vksToRelease: [CGKeyCode] = Array(activeModifierVKs)
+        for vk in allModifierVKs where !vksToRelease.contains(vk) {
+            vksToRelease.append(vk)
+        }
+        activeModifierVKs.removeAll()
+        modifierLock.unlock()
+
+        guard AXIsProcessTrusted() else { return }
+        for modVK in vksToRelease {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: modVK, keyDown: false) {
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
     static var hasAccessibilityPermission: Bool {
         AXIsProcessTrusted()
     }
@@ -546,12 +628,22 @@ enum RemoteInputInjector {
         guard AXIsProcessTrusted() else { return }
         let vkFromCode = jsCode.flatMap { mapJSCodeToMacVK($0) }
         guard let vk = vkFromCode ?? keyCode.flatMap({ CGKeyCode(exactly: $0) }) else { return }
+
+        var flags: CGEventFlags = []
+        if shift { flags.insert(.maskShift) }
+        if ctrl { flags.insert(.maskControl) }
+        if alt { flags.insert(.maskAlternate) }
+        if meta { flags.insert(.maskCommand) }
+
+        let staleModifiers = syncModifierState(vk: vk, isDown: isDown, shift: shift, ctrl: ctrl, alt: alt, meta: meta)
+        for modVK in staleModifiers {
+            if let releaseEv = CGEvent(keyboardEventSource: nil, virtualKey: modVK, keyDown: false) {
+                releaseEv.flags = flags
+                releaseEv.post(tap: .cghidEventTap)
+            }
+        }
+
         if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: isDown) {
-            var flags: CGEventFlags = []
-            if shift { flags.insert(.maskShift) }
-            if ctrl { flags.insert(.maskControl) }
-            if alt { flags.insert(.maskAlternate) }
-            if meta { flags.insert(.maskCommand) }
             ev.flags = flags
             ev.post(tap: .cghidEventTap)
         }

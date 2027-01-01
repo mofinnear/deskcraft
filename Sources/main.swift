@@ -28,6 +28,7 @@ final class DeskCraftStore: ObservableObject {
     @Published var hasAccessibilityPermission: Bool = false
     @Published var hostStatusMessage: String = ""
     @Published var clashFixResultMessage: String = ""
+    @Published var launchAtLogin: Bool = LaunchAgentManager.isEnabled()
 
     // Client connection form & peers
     @Published var connectInput: String = ""
@@ -143,6 +144,16 @@ final class DeskCraftStore: ObservableObject {
             toast("✅ Clash Verge 直连规则已就绪")
         } else {
             toast("✅ 已自动写入 Clash Verge 直连规则")
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let res = LaunchAgentManager.setEnabled(enabled)
+        launchAtLogin = LaunchAgentManager.isEnabled()
+        if res.ok {
+            toast(enabled ? "✅ \(res.message)" : res.message)
+        } else {
+            toast("❌ \(res.message)")
         }
     }
 
@@ -1395,6 +1406,28 @@ struct DeskCraftRootView: View {
                         }
                     }
 
+                    // 3. 启动与系统
+                    card(title: "启动与系统", icon: "power") {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("开机自动启动")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.92))
+                                Text("登录 macOS 时自动启动 DeskCraft（~/Library/LaunchAgents）")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.white.opacity(0.48))
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { store.launchAtLogin },
+                                set: { store.setLaunchAtLogin($0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .tint(accent)
+                        }
+                    }
+
                     // 3. 网络与代理（连不上？点此诊断）
                     card(title: "网络与代理（连不上？点此诊断）", icon: "network") {
                         VStack(alignment: .leading, spacing: 12) {
@@ -1871,6 +1904,36 @@ enum DeskCraftEntry {
             fputs("FAIL: ClashVergeFixer idempotent merge\n", stderr); exit(1)
         }
 
-        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, peer_sanitize=ok, clash_merge=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
+        // 8. LaunchAgent plist generation self-test (isolated temp directory only!)
+        let tmpPlist = tmpDir.appendingPathComponent("io.github.mofinnear.deskcraft.plist")
+        let enableRes = LaunchAgentManager.setEnabled(true, plistOverride: tmpPlist)
+        let plistContent = (try? String(contentsOf: tmpPlist, encoding: .utf8)) ?? ""
+        let enabledAfterWrite = LaunchAgentManager.isEnabled(plistOverride: tmpPlist)
+        let disableRes = LaunchAgentManager.setEnabled(false, plistOverride: tmpPlist)
+        let enabledAfterRemove = LaunchAgentManager.isEnabled(plistOverride: tmpPlist)
+        guard enableRes.ok && enabledAfterWrite
+                && plistContent.contains("io.github.mofinnear.deskcraft")
+                && plistContent.contains("/Applications/DeskCraft.app/Contents/MacOS/DeskCraft")
+                && plistContent.contains("<key>RunAtLoad</key>")
+                && disableRes.ok && !enabledAfterRemove else {
+            fputs("FAIL: LaunchAgentManager temp plist test\n", stderr); exit(1)
+        }
+
+        // 9. RemoteInputInjector modifier sticky-key sync self-test (no CGEvent posted!)
+        RemoteInputInjector.clearModifierTracking()
+        defer { RemoteInputInjector.clearModifierTracking() }
+        let modDown = RemoteInputInjector.syncModifierState(vk: 55, isDown: true, shift: false, ctrl: false, alt: false, meta: true)
+        let modDownCtrl = RemoteInputInjector.syncModifierState(vk: 59, isDown: true, shift: false, ctrl: true, alt: false, meta: true)
+        let snap1 = RemoteInputInjector.activeModifiersSnapshot()
+        let staleRelease = RemoteInputInjector.syncModifierState(vk: 32, isDown: true, shift: false, ctrl: true, alt: false, meta: false)
+        let snap2 = RemoteInputInjector.activeModifiersSnapshot()
+        guard modDown.isEmpty && modDownCtrl.isEmpty
+                && snap1 == Set([55, 59])
+                && staleRelease == [55]
+                && snap2 == Set([59]) else {
+            fputs("FAIL: RemoteInputInjector modifier sync\n", stderr); exit(1)
+        }
+
+        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, peer_sanitize=ok, clash_merge=ok, launch_plist=ok, modifier_sync=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
     }
 }
