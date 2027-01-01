@@ -8,10 +8,12 @@ import Network
 struct LocalNetworkAddresses {
     var lanIP: String?
     var tailscaleIP: String?
+    var hasTunProxy: Bool = false
 
     static func detect() -> LocalNetworkAddresses {
         var lan: String?
         var ts: String?
+        var hasTun = false
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return LocalNetworkAddresses() }
         defer { freeifaddrs(ifaddr) }
@@ -28,7 +30,7 @@ struct LocalNetworkAddresses {
                     if parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127 {
                         ts = ip
                     } else if parts[0] == 198 && (parts[1] == 18 || parts[1] == 19) {
-                        // Skip Meta/Clash/benchmark TUN 198.18.0.0/15
+                        hasTun = true
                     } else if name.hasPrefix("en") &&
                                 ((parts[0] == 192 && parts[1] == 168) ||
                                  (parts[0] == 10) ||
@@ -41,7 +43,7 @@ struct LocalNetworkAddresses {
             }
             ptr = cur.pointee.ifa_next
         }
-        return LocalNetworkAddresses(lanIP: lan, tailscaleIP: ts)
+        return LocalNetworkAddresses(lanIP: lan, tailscaleIP: ts, hasTunProxy: hasTun)
     }
 }
 
@@ -572,6 +574,8 @@ final class DeskCraftClientSession: ObservableObject {
         sessionId = sid
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = pendingFallbackHosts.isEmpty ? 8 : 2.5
+        // Bypass macOS System HTTP/SOCKS Proxy (Clash Verge / Surge) so direct LAN/Tailscale traffic never detours!
+        cfg.connectionProxyDictionary = [:]
         let task = URLSession(configuration: cfg).webSocketTask(with: url)
         task.maximumMessageSize = 32 * 1024 * 1024
         wsTask = task

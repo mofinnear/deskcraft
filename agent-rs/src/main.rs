@@ -1,4 +1,7 @@
+mod h264_enc;
 mod protocol;
+
+use h264_enc::{fast_frame_fingerprint, H264SoftwareEncoder};
 
 use axum::{
     extract::{
@@ -101,6 +104,7 @@ struct LanCandidate {
 struct DetectedAddresses {
     lan: Vec<LanCandidate>,
     tailscale: Vec<LanCandidate>,
+    has_tun_proxy: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,6 +141,7 @@ struct LocalHostInfo {
     pin: String,
     port: u16,
     active_clients: usize,
+    has_tun_proxy: bool,
     lan_addresses: Vec<EndpointItem>,
     tailscale_addresses: Vec<EndpointItem>,
     config: StreamQualityConfig,
@@ -159,6 +164,7 @@ struct SharedState {
     input_tx: std_mpsc::Sender<InputCommand>,
     clip_tx: std_mpsc::SyncSender<ClipboardCommand>,
     active_clients: AtomicUsize,
+    force_keyframe: AtomicBool,
     clipboard_sync_enabled: AtomicBool,
     auth_guard: Mutex<(u32, Option<Instant>)>,
     last_clipboard_norm: Mutex<String>,
@@ -239,8 +245,18 @@ fn lan_interface_priority(name: &str, ip: Ipv4Addr) -> (u8, u8) {
 fn classify_interfaces(entries: &[(String, Ipv4Addr)]) -> DetectedAddresses {
     let mut lan = Vec::new();
     let mut tailscale = Vec::new();
+    let mut has_tun_proxy = false;
 
     for (name, ip) in entries {
+        let oct = ip.octets();
+        let lower = name.to_ascii_lowercase();
+        if (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+            || lower.contains("meta")
+            || lower.contains("clash")
+            || lower.contains("mihomo")
+        {
+            has_tun_proxy = true;
+        }
         if is_tailscale_cgnat(*ip) {
             if !tailscale.iter().any(|c: &LanCandidate| c.ip == *ip) {
                 tailscale.push(LanCandidate { interface: name.clone(), ip: *ip });
@@ -262,7 +278,7 @@ fn classify_interfaces(entries: &[(String, Ipv4Addr)]) -> DetectedAddresses {
     }
 
     lan.sort_by_key(|c| lan_interface_priority(&c.interface, c.ip));
-    DetectedAddresses { lan, tailscale }
+    DetectedAddresses { lan, tailscale, has_tun_proxy }
 }
 
 fn detect_addresses() -> DetectedAddresses {
@@ -715,6 +731,7 @@ async fn local_info_handler(
         pin: state.pin.read().await.clone(),
         port: state.port,
         active_clients: state.active_clients.load(Ordering::Relaxed),
+        has_tun_proxy: detected.has_tun_proxy,
         lan_addresses,
         tailscale_addresses,
         config: state.config.read().await.clone(),
@@ -742,12 +759,15 @@ async fn local_config_handler(
     if !addr.ip().is_loopback() {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
-    cfg.codec = "jpeg".into();
+    if cfg.codec != "jpeg" {
+        cfg.codec = "h264".into();
+    }
     cfg.fps = cfg.fps.clamp(5, 60);
-    cfg.max_bitrate_mbps = cfg.max_bitrate_mbps.clamp(1.0, 30.0);
+    cfg.max_bitrate_mbps = cfg.max_bitrate_mbps.clamp(0.5, 30.0);
     let disp_count = state.monitor_rects.read().await.len().max(1);
     cfg.display_index = cfg.display_index.min(disp_count - 1);
     state.clipboard_sync_enabled.store(cfg.clipboard_sync, Ordering::Relaxed);
+    state.force_keyframe.store(true, Ordering::Relaxed);
     *state.config.write().await = cfg.clone();
     let sync = ControlEnvelope {
         msg_type: "stream_config".into(),
@@ -810,6 +830,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 }
                                 authed = true;
                                 state.active_clients.fetch_add(1, Ordering::Relaxed);
+                                state.force_keyframe.store(true, Ordering::Relaxed);
                                 let cfg = state.config.read().await.clone();
                                 let displays = state.displays.read().await.clone();
                                 let reply = ControlEnvelope {
@@ -846,12 +867,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                         }
                         "stream_config" if authed => {
                             if let Some(mut cfg) = env.config {
-                                cfg.codec = "jpeg".into();
+                                if cfg.codec != "jpeg" {
+                                    cfg.codec = "h264".into();
+                                }
                                 cfg.fps = cfg.fps.clamp(5, 60);
-                                cfg.max_bitrate_mbps = cfg.max_bitrate_mbps.clamp(1.0, 30.0);
+                                cfg.max_bitrate_mbps = cfg.max_bitrate_mbps.clamp(0.5, 30.0);
                                 let disp_count = state.monitor_rects.read().await.len().max(1);
                                 cfg.display_index = cfg.display_index.min(disp_count - 1);
                                 state.clipboard_sync_enabled.store(cfg.clipboard_sync, Ordering::Relaxed);
+                                state.force_keyframe.store(true, Ordering::Relaxed);
                                 *state.config.write().await = cfg.clone();
                                 let sync = ControlEnvelope {
                                     msg_type: "stream_config".into(),
@@ -1013,8 +1037,8 @@ async fn main() {
     let init_cfg = StreamQualityConfig {
         resolution: args.resolution,
         fps: args.fps.clamp(5, 60),
-        max_bitrate_mbps: args.max_mbps.clamp(1.0, 30.0),
-        codec: "jpeg".into(),
+        max_bitrate_mbps: args.max_mbps.clamp(0.5, 30.0),
+        codec: "h264".into(),
         jpeg_quality: 0.72,
         clipboard_sync: true,
         display_index: 0,
@@ -1037,6 +1061,7 @@ async fn main() {
         input_tx,
         clip_tx,
         active_clients: AtomicUsize::new(0),
+        force_keyframe: AtomicBool::new(true),
         clipboard_sync_enabled: AtomicBool::new(true),
         auth_guard: Mutex::new((0, None)),
         last_clipboard_norm: Mutex::new(String::new()),
@@ -1132,54 +1157,104 @@ async fn main() {
         }
     });
 
-    // Adaptive Screen Capture Loop
+    // Dedicated Adaptive Capture + OpenH264 Inter-Frame Encoder Thread
+    // Features: Cached Monitor handle + Static-Screen Zero-Traffic Skip + H.264 (5-10x less bandwidth than JPEG!)
     let cap_state = state.clone();
-    tokio::spawn(async move {
-        let mut cur_quality: u8 = 72;
-        let mut last_bytes: usize = 0;
-        loop {
-            if cap_state.active_clients.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-            let cfg = cap_state.config.read().await.clone();
-            let frame_interval = Duration::from_millis((1000 / cfg.fps.clamp(5, 60)) as u64);
-            let started = tokio::time::Instant::now();
-            cur_quality = cfg.effective_jpeg_quality(cur_quality, last_bytes);
-            let q = cur_quality;
-            let cfg_clone = cfg.clone();
+    std::thread::Builder::new()
+        .name("deskcraft-capture".into())
+        .spawn(move || {
+            let mut h264 = H264SoftwareEncoder::new();
+            let mut cached_mon: Option<(usize, Monitor)> = None;
+            let mut last_hash: u64 = 0;
+            let mut last_sent_at = Instant::now() - Duration::from_secs(10);
+            let mut cur_jpeg_quality: u8 = 70;
+            let mut last_bytes: usize = 0;
 
-            let encoded = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-                let monitors = Monitor::all().ok()?;
-                let mon = monitors.get(cfg_clone.display_index).or_else(|| monitors.first())?;
-                let rgba = mon.capture_image().ok()?;
-                let (tw, th) = cfg_clone.target_size(rgba.width(), rgba.height());
+            loop {
+                if cap_state.active_clients.load(Ordering::Relaxed) == 0 {
+                    cached_mon = None;
+                    last_hash = 0;
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+
+                let cfg = cap_state.config.blocking_read().clone();
+                let frame_interval = Duration::from_millis((1000 / cfg.fps.clamp(5, 60)) as u64);
+                let started = Instant::now();
+                let want_key = cap_state.force_keyframe.swap(false, Ordering::Relaxed);
+
+                // Reuse cached Monitor handle (only re-enumerate on display switch or error!)
+                let need_refresh = match &cached_mon {
+                    Some((idx, _)) => *idx != cfg.display_index,
+                    None => true,
+                };
+                if need_refresh {
+                    if let Ok(mons) = Monitor::all() {
+                        if let Some(m) = mons.into_iter().nth(cfg.display_index).or_else(|| Monitor::all().ok()?.into_iter().next()) {
+                            cached_mon = Some((cfg.display_index, m));
+                        }
+                    }
+                }
+
+                let rgba_opt = cached_mon.as_ref().and_then(|(_, m)| m.capture_image().ok());
+                let Some(rgba) = rgba_opt else {
+                    cached_mon = None;
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                };
+
+                // Static-Screen Zero-Traffic Skip: skip encoding when screen hasn't changed!
+                let fp = fast_frame_fingerprint(rgba.as_raw());
+                let is_static = !want_key && fp == last_hash && last_sent_at.elapsed() < Duration::from_millis(1500);
+                if is_static {
+                    let elapsed = started.elapsed();
+                    if elapsed < frame_interval {
+                        std::thread::sleep(frame_interval - elapsed);
+                    }
+                    continue;
+                }
+                last_hash = fp;
+
+                let (tw, th) = cfg.target_size(rgba.width(), rgba.height());
                 let dyn_img = DynamicImage::ImageRgba8(rgba);
-                let filter = if cfg_clone.fps >= 30 { FilterType::Nearest } else { FilterType::Triangle };
+                let filter = if cfg.fps >= 30 { FilterType::Nearest } else { FilterType::Triangle };
                 let rgb = if tw != dyn_img.width() || th != dyn_img.height() {
                     dyn_img.resize_exact(tw, th, filter).to_rgb8()
                 } else {
                     dyn_img.to_rgb8()
                 };
-                let mut jpeg_buf = Vec::with_capacity(64 * 1024);
-                let mut enc = JpegEncoder::new_with_quality(&mut jpeg_buf, q);
-                enc.encode_image(&rgb).ok()?;
-                Some(encode_video_packet(FRAME_TYPE_JPEG, tw, th, now_ms(), &jpeg_buf))
-            })
-            .await
-            .ok()
-            .flatten();
 
-            if let Some(pkt) = encoded {
-                last_bytes = pkt.len();
-                let _ = cap_state.video_tx.send(Arc::new(pkt));
+                let pkt_opt: Option<Vec<u8>> = if cfg.codec != "jpeg"
+                    && h264.ensure_configured(tw, th, cfg.fps, cfg.max_bitrate_mbps)
+                {
+                    if want_key {
+                        h264.force_intra();
+                    }
+                    h264.encode_rgb(rgb.as_raw(), tw, th, now_ms())
+                } else {
+                    cur_jpeg_quality = cfg.effective_jpeg_quality(cur_jpeg_quality, last_bytes);
+                    let mut jpeg_buf = Vec::with_capacity(48 * 1024);
+                    let mut enc = JpegEncoder::new_with_quality(&mut jpeg_buf, cur_jpeg_quality);
+                    if enc.encode_image(&rgb).is_ok() {
+                        Some(encode_video_packet(FRAME_TYPE_JPEG, tw, th, now_ms(), &jpeg_buf))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(pkt) = pkt_opt {
+                    last_bytes = pkt.len();
+                    last_sent_at = Instant::now();
+                    let _ = cap_state.video_tx.send(Arc::new(pkt));
+                }
+
+                let elapsed = started.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
             }
-            let elapsed = started.elapsed();
-            if elapsed < frame_interval {
-                tokio::time::sleep(frame_interval - elapsed).await;
-            }
-        }
-    });
+        })
+        .expect("spawn capture worker");
 
     // Wait briefly until server task is actively serving /health before printing Ready banner!
     for _ in 0..20 {

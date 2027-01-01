@@ -23,6 +23,7 @@ final class DeskCraftStore: ObservableObject {
     @Published var localDisplays: [DisplayDescriptor] = []
     @Published var lanIP: String? = nil
     @Published var tailscaleIP: String? = nil
+    @Published var hasTunProxy: Bool = false
     @Published var hasScreenPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var hostStatusMessage: String = ""
@@ -107,8 +108,32 @@ final class DeskCraftStore: ObservableObject {
         let addrs = LocalNetworkAddresses.detect()
         lanIP = addrs.lanIP
         tailscaleIP = addrs.tailscaleIP
+        hasTunProxy = addrs.hasTunProxy
         hasScreenPermission = RemoteInputInjector.hasScreenRecordingPermission
         hasAccessibilityPermission = RemoteInputInjector.hasAccessibilityPermission
+    }
+
+    static let clashDirectRulesSnippet: String = """
+    # Clash Verge / Mihomo 直连规则（避免 DeskCraft 走代理绕远）
+    # 1. 在「覆写 / 规则」中添加：
+    - PROCESS-NAME,DeskCraft,DIRECT
+    - PROCESS-NAME,deskcraft-agent.exe,DIRECT
+    - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+    - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+    - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+    - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+    # 2. 若开启 TUN 模式，建议在 tun.route-exclude-address 中加入：
+    #    - 100.64.0.0/10
+    #    - 192.168.0.0/16
+    """
+
+    func applyScenePreset(resolution: ResolutionPreset, fps: Int, mbps: Double, name: String) {
+        hostConfig.resolution = resolution
+        hostConfig.fps = fps
+        hostConfig.maxBitrateMbps = mbps
+        hostConfig.codec = .h264
+        applyHostConfigLive()
+        toast("⚡ 已切换「\(name)」：\(resolution.label) · \(fps)fps · \(String(format: "%.1f", mbps))Mbps")
     }
 
     func regeneratePin() {
@@ -701,20 +726,35 @@ struct DeskCraftRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    // MARK: Tab 0 - Host Dashboard
+    @ViewBuilder
+    private func tealPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                .foregroundColor(active ? Color(red: 0.04, green: 0.10, blue: 0.12) : .white.opacity(0.68))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(active ? accent : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Tab 0 - Host Dashboard (Balanced, Cohesive Darkroom Layout)
     private var hostDashboard: some View {
         ScrollView {
             HStack(alignment: .top, spacing: 18) {
-                // Left Column: Host Control + Access Info + Permissions
+                // Left Column: Host Status + Smart Token + Permissions + Clash/TUN Bypass
                 VStack(spacing: 16) {
                     card(title: "本机被控主机", icon: "antenna.radiowaves.left.and.right") {
                         HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text("6 位安全访问码 (PIN)")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(.white.opacity(0.5))
                                 Text(store.hostPin)
-                                    .font(.system(size: 28, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 30, weight: .bold, design: .monospaced))
                                     .foregroundColor(accent)
                                     .tracking(4)
                             }
@@ -725,7 +765,7 @@ struct DeskCraftRootView: View {
                                 } label: {
                                     Label(store.isHosting ? "停止共享" : "开启被控服务", systemImage: store.isHosting ? "stop.fill" : "play.fill")
                                         .font(.system(size: 12.5, weight: .semibold))
-                                        .frame(width: 130)
+                                        .frame(width: 132)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(store.isHosting ? .red : accent)
@@ -734,148 +774,183 @@ struct DeskCraftRootView: View {
                                 Button("刷新访问码") { store.regeneratePin() }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
-                                    .frame(width: 130)
+                                    .frame(width: 132)
                             }
                         }
 
                         if !store.hostStatusMessage.isEmpty {
                             Text(store.hostStatusMessage)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.white.opacity(0.6))
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.55))
                         }
 
-                        Divider().opacity(0.15)
-
-                        // Single Smart Auto-Route Connect Token (LAN + Tailscale auto-failover!)
-                        VStack(alignment: .leading, spacing: 9) {
-                            if let smartToken = ConnectionStringParser.buildSmartToken(
-                                lanIP: store.lanIP,
-                                tailscaleIP: store.tailscaleIP,
-                                port: store.hostPort,
-                                pin: store.hostPin
-                            ) {
-                                endpointRow(label: "一键连接口令（自动优选局域网 / 跨网直连，已含 PIN）", value: smartToken)
-                            }
-                            Text("复制上面这一条口令，去另一台电脑的 DeskCraft 或浏览器直接粘贴即可自动选路秒连，无需区分局域网或 Tailscale。")
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.45))
-                                .fixedSize(horizontal: false, vertical: true)
+                        if let smartToken = ConnectionStringParser.buildSmartToken(
+                            lanIP: store.lanIP,
+                            tailscaleIP: store.tailscaleIP,
+                            port: store.hostPort,
+                            pin: store.hostPin
+                        ) {
+                            endpointRow(label: "一键连接口令（自动选路，已含 PIN）", value: smartToken)
                         }
                     }
 
-                    card(title: "系统权限状态", icon: "checkmark.shield") {
+                    card(title: "系统权限与代理直连", icon: "checkmark.shield") {
                         permissionRow(
-                            title: "屏幕录制权限（60fps 画面串流必需）",
+                            title: "屏幕录制权限（画面串流）",
                             granted: store.hasScreenPermission,
                             pane: "Privacy_ScreenCapture"
                         )
                         permissionRow(
-                            title: "辅助功能权限（远程鼠标与键盘控制必需）",
+                            title: "辅助功能权限（键鼠操控）",
                             granted: store.hasAccessibilityPermission,
                             pane: "Privacy_Accessibility"
                         )
-                        HStack {
+
+                        Divider().opacity(0.14)
+
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: store.hasTunProxy ? "bolt.shield.fill" : "network")
+                                .foregroundColor(store.hasTunProxy ? .orange : accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(store.hasTunProxy ? "检测到 Clash / TUN 代理网卡" : "已启用自动绕过系统代理直连")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.9))
+                                Text("开启 TUN 模式时建议放行 100.64.0.0/10 与局域网网段")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.white.opacity(0.48))
+                            }
                             Spacer()
-                            Button("刷新权限状态") { store.refreshNetworkAndPermissions() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                            Button("复制分流规则") {
+                                store.copyToPasteboard(DeskCraftStore.clashDirectRulesSnippet, label: " Clash Verge 直连规则")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
                         }
                     }
                 }
                 .frame(maxWidth: .infinity)
 
-                // Right Column: Full User-Controllable Streaming & Clipboard Settings
+                // Right Column: Scene Presets + Cohesive Ocean-Teal Controls + Clipboard Sync
                 VStack(spacing: 16) {
-                    card(title: "清晰度、帧率与带宽控制（支持不断连热调节）", icon: "slider.horizontal.3") {
+                    card(title: "画质与省流控制（不断连热切换）", icon: "slider.horizontal.3") {
+                        // 3 One-Click Scene Presets
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("清晰度 / 分辨率上限")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.6))
-                            Picker("", selection: $store.hostConfig.resolution) {
-                                ForEach(ResolutionPreset.allCases) { r in
-                                    Text(r.label).tag(r)
+                            Text("快捷场景预设（默认 H.264 帧间压缩 + 静止零流量）")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.5))
+                            HStack(spacing: 8) {
+                                presetCard("极速省流", sub: "540p · 20fps · 1.5M", active: store.hostConfig.resolution == .p540 && store.hostConfig.maxBitrateMbps <= 2.0) {
+                                    store.applyScenePreset(resolution: .p540, fps: 20, mbps: 1.5, name: "极速省流")
+                                }
+                                presetCard("办公均衡", sub: "720p · 30fps · 3M", active: store.hostConfig.resolution == .p720 && store.hostConfig.maxBitrateMbps <= 4.0) {
+                                    store.applyScenePreset(resolution: .p720, fps: 30, mbps: 3.0, name: "办公均衡")
+                                }
+                                presetCard("高清丝滑", sub: "1080p · 60fps · 8M", active: store.hostConfig.resolution == .p1080 && store.hostConfig.fps == 60) {
+                                    store.applyScenePreset(resolution: .p1080, fps: 60, mbps: 8.0, name: "高清丝滑")
                                 }
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .controlSize(.small)
                         }
 
+                        // Resolution pills (Ocean-Teal, zero system blue clash)
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("目标帧率上限")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.6))
-                            Picker("", selection: $store.hostConfig.fps) {
-                                Text("15 FPS（极省流）").tag(15)
-                                Text("30 FPS（均衡）").tag(30)
-                                Text("60 FPS（丝滑）").tag(60)
+                            Text("清晰度")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.5))
+                            HStack(spacing: 3) {
+                                ForEach(ResolutionPreset.allCases) { r in
+                                    tealPill(r.label, active: store.hostConfig.resolution == r) {
+                                        store.hostConfig.resolution = r
+                                        store.applyHostConfigLive()
+                                    }
+                                }
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .controlSize(.small)
+                            .padding(3)
+                            .background(bgInput)
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(strokeInput, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
 
-                        VStack(alignment: .leading, spacing: 6) {
+                        // FPS + Codec side by side
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("帧率上限")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.5))
+                                HStack(spacing: 3) {
+                                    ForEach([15, 30, 60], id: \.self) { f in
+                                        tealPill("\(f) FPS", active: store.hostConfig.fps == f) {
+                                            store.hostConfig.fps = f
+                                            store.applyHostConfigLive()
+                                        }
+                                    }
+                                }
+                                .padding(3)
+                                .background(bgInput)
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(strokeInput, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("编码")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.5))
+                                HStack(spacing: 3) {
+                                    tealPill("H.264", active: store.hostConfig.codec == .h264) {
+                                        store.hostConfig.codec = .h264
+                                        store.applyHostConfigLive()
+                                    }
+                                    tealPill("JPEG", active: store.hostConfig.codec == .jpeg) {
+                                        store.hostConfig.codec = .jpeg
+                                        store.applyHostConfigLive()
+                                    }
+                                }
+                                .padding(3)
+                                .background(bgInput)
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(strokeInput, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .frame(width: 136)
+                        }
+
+                        // Smooth tickless continuous bandwidth slider
+                        VStack(alignment: .leading, spacing: 5) {
                             HStack {
-                                Text("带宽 / 码率上限")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(.white.opacity(0.6))
+                                Text("带宽上限")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.5))
                                 Spacer()
                                 Text(String(format: "%.1f Mbps", store.hostConfig.maxBitrateMbps))
                                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                                     .foregroundColor(accent)
                             }
-                            Slider(value: $store.hostConfig.maxBitrateMbps, in: 1.0...30.0, step: 0.5)
-                                .tint(accent)
-                            HStack {
-                                Text("1 Mbps（弱网/4G）").font(.system(size: 10)).foregroundColor(.white.opacity(0.4))
-                                Spacer()
-                                Text("8 Mbps（推荐）").font(.system(size: 10)).foregroundColor(.white.opacity(0.4))
-                                Spacer()
-                                Text("30 Mbps（无损感）").font(.system(size: 10)).foregroundColor(.white.opacity(0.4))
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("视频编码通道")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.6))
-                            Picker("", selection: $store.hostConfig.codec) {
-                                ForEach(VideoCodecMode.allCases) { c in
-                                    Text(c.label).tag(c)
+                            Slider(value: $store.hostConfig.maxBitrateMbps, in: 1.0...30.0) { editing in
+                                if !editing {
+                                    store.hostConfig.maxBitrateMbps = (store.hostConfig.maxBitrateMbps * 2).rounded() / 2
+                                    store.applyHostConfigLive()
                                 }
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .controlSize(.small)
-                        }
-
-                        HStack {
-                            Spacer()
-                            Button("立即应用传输参数") { store.applyHostConfigLive() }
-                                .buttonStyle(.borderedProminent)
-                                .tint(accent)
-                                .controlSize(.small)
+                            .tint(accent)
                         }
                     }
 
                     card(title: "双向剪贴板同步", icon: "doc.on.clipboard") {
-                        Toggle("自动实时双向同步剪贴板（含防回环保护）", isOn: $store.hostConfig.clipboardSync)
-                            .toggleStyle(.switch)
-                            .tint(accent)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .onChange(of: store.hostConfig.clipboardSync) { _ in
-                                store.applyHostConfigLive()
-                            }
-                        Text("开启后，你在本地或远端任意一侧按 Cmd+C / Ctrl+C 复制文本，都会在 0.4 秒内自动同步到另一台设备。")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.5))
                         HStack {
-                            Button("立即推送本机剪贴板") { store.pushLocalClipboardNow() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(!store.isHosting)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("实时双向同步（防回环）")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.9))
+                                Text("任一侧复制文本 0.4 秒内自动同步到另一台设备")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.white.opacity(0.45))
+                            }
                             Spacer()
+                            Toggle("", isOn: $store.hostConfig.clipboardSync)
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .tint(accent)
+                                .onChange(of: store.hostConfig.clipboardSync) { _ in
+                                    store.applyHostConfigLive()
+                                }
                         }
                     }
                 }
@@ -883,6 +958,29 @@ struct DeskCraftRootView: View {
             }
             .padding(20)
         }
+    }
+
+    @ViewBuilder
+    private func presetCard(_ title: String, sub: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(active ? accent : .white.opacity(0.9))
+                Text(sub)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.48))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(active ? accent.opacity(0.14) : bgInput)
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(active ? accent.opacity(0.6) : strokeInput, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder

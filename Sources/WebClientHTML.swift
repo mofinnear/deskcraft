@@ -360,9 +360,19 @@ enum WebClientHTML {
                 <button id="btnCopyPin" class="btn">仅复制 PIN</button>
               </div>
               <div class="epLabel">已自动收录可用线路：${escHtml(routeSummary)}</div>
+              ${localInfo.hasTunProxy ? `
+                <div class="epItem" style="margin-top:10px;border-color:rgba(245,158,11,0.4)">
+                  <div><div class="epLabel" style="color:#fbbf24">检测到 Clash / TUN 代理网卡</div><div class="epLabel">建议放行 100.64.0.0/10 与局域网避免绕远</div></div>
+                  <button id="btnCopyClashRule" class="btn sm">复制直连规则</button>
+                </div>` : ''}
             </div>
             <div class="card">
-              <div class="cardTitle">本机推流与剪贴板默认参数</div>
+              <div class="cardTitle">画质与省流控制（H.264 帧间压缩 + 静止零流量）</div>
+              <div class="btnRow" style="margin-top:0;margin-bottom:12px">
+                <button class="btn sm" style="flex:1" id="preEco">极速省流 1.5M</button>
+                <button class="btn sm" style="flex:1" id="preBal">办公均衡 3M</button>
+                <button class="btn sm" style="flex:1" id="prePro">高清丝滑 8M</button>
+              </div>
               <div class="row">
                 <div class="rowHeader"><span>清晰度上限</span><strong>${escHtml(cfg.resolution)}</strong></div>
                 <select id="hRes">
@@ -447,6 +457,25 @@ enum WebClientHTML {
           showToast('🔑 已刷新 6 位访问码');
         }
       };
+      const clashSnippet = `# Clash Verge / Mihomo 直连分流规则（避免 DeskCraft 走代理绕远）
+- PROCESS-NAME,deskcraft-agent.exe,DIRECT
+- PROCESS-NAME,DeskCraft,DIRECT
+- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+# TUN 模式 tun.route-exclude-address 建议加入：100.64.0.0/10 和 192.168.0.0/16`;
+      if ($('btnCopyClashRule')) {
+        $('btnCopyClashRule').onclick = () => copyTextRobust(clashSnippet).then(() => showToast('✅ 已复制 Clash Verge 直连规则'));
+      }
+      async function applyHostPreset(res, fps, mbps, name) {
+        const nextCfg = { ...cfg, resolution: res, fps, maxBitrateMbps: mbps, codec: 'h264', clipboardSync: $('hClip').checked };
+        const r = await fetch('/api/local-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextCfg) });
+        if (r.ok) { localInfo.config = await r.json(); renderHub(); showToast(`⚡ 已切换「${name}」`); }
+      }
+      $('preEco').onclick = () => applyHostPreset('540p', 20, 1.5, '极速省流');
+      $('preBal').onclick = () => applyHostPreset('720p', 30, 3.0, '办公均衡');
+      $('prePro').onclick = () => applyHostPreset('1080p', 60, 8.0, '高清丝滑');
       $('hBit').oninput = e => { $('hBitVal').textContent = `${parseFloat(e.target.value).toFixed(1)} Mbps`; };
       $('btnSaveHostCfg').onclick = async () => {
         const nextCfg = {

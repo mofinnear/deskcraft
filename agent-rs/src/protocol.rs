@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const DESKCRAFT_FRAME_MAGIC: u8 = 0xDC;
+pub const FRAME_TYPE_H264_KEY: u8 = 0x01;
+pub const FRAME_TYPE_H264_DELTA: u8 = 0x02;
 pub const FRAME_TYPE_JPEG: u8 = 0x03;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -25,7 +27,7 @@ pub struct StreamQualityConfig {
 fn default_resolution() -> String { "1080p".to_string() }
 fn default_fps() -> u32 { 30 }
 fn default_bitrate() -> f64 { 8.0 }
-fn default_codec() -> String { "jpeg".to_string() }
+fn default_codec() -> String { "h264".to_string() }
 fn default_jpeg_quality() -> f64 { 0.72 }
 fn default_true() -> bool { true }
 
