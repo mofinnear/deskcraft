@@ -23,12 +23,16 @@ struct LocalNetworkAddresses {
                 var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: hostBuf)
-                    if ip.hasPrefix("100.") {
-                        let parts = ip.split(separator: ".").compactMap { Int($0) }
-                        if parts.count == 4 && parts[1] >= 64 && parts[1] <= 127 {
-                            ts = ip
-                        }
-                    } else if (name.hasPrefix("en") || name.hasPrefix("bridge")) && !ip.hasPrefix("169.254.") && !ip.hasPrefix("127.") {
+                    let parts = ip.split(separator: ".").compactMap { Int($0) }
+                    guard parts.count == 4 else { ptr = cur.pointee.ifa_next; continue }
+                    if parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127 {
+                        ts = ip
+                    } else if parts[0] == 198 && (parts[1] == 18 || parts[1] == 19) {
+                        // Skip Meta/Clash/benchmark TUN 198.18.0.0/15
+                    } else if name.hasPrefix("en") &&
+                                ((parts[0] == 192 && parts[1] == 168) ||
+                                 (parts[0] == 10) ||
+                                 (parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31)) {
                         if lan == nil || name == "en0" {
                             lan = ip
                         }

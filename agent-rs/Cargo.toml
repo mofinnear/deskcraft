@@ -1,6 +1,6 @@
 [package]
 name = "deskcraft-agent"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Cross-platform DeskCraft remote desktop host agent for Windows, Ubuntu/Linux, and macOS"
 license = "MIT"
@@ -18,6 +18,9 @@ arboard = "3"
 if-addrs = "0.13"
 rand = "0.8"
 clap = { version = "4", features = ["derive"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [profile.release]
 opt-level = 3

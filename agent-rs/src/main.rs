@@ -7,7 +7,7 @@ use axum::{
     },
     response::Html,
     routing::get,
-    Router,
+    Json, Router,
 };
 use clap::Parser;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
@@ -15,8 +15,11 @@ use futures_util::{SinkExt, StreamExt};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage};
 use protocol::{encode_video_packet, ControlEnvelope, DisplayDescriptor, StreamQualityConfig, FRAME_TYPE_JPEG};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use std::{
-    net::{IpAddr, SocketAddr},
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc as std_mpsc, Arc, Mutex,
@@ -26,15 +29,28 @@ use std::{
 use tokio::sync::{broadcast, RwLock};
 use xcap::Monitor;
 
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const WEB_HTML: &str = include_str!("web_client.html");
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024; // 1 MiB cap
 
 #[derive(Parser, Debug)]
-#[command(name = "deskcraft-agent", version = "1.0.0", about = "DeskCraft Cross-Platform Remote Desktop Host (Windows / Ubuntu / macOS)")]
+#[command(
+    name = "deskcraft-agent",
+    version = AGENT_VERSION,
+    about = "DeskCraft Cross-Platform Remote Desktop Host (Windows / Ubuntu / macOS)"
+)]
 struct Args {
     /// Port to listen on (HTTP Web Client + WebSocket stream)
     #[arg(short, long, default_value_t = 17900)]
     port: u16,
+
+    /// Bind IP address (default: 0.0.0.0)
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: String,
+
+    /// Optional network interface name to bind to (overrides --bind)
+    #[arg(long)]
+    interface: Option<String>,
 
     /// Optional custom 6-digit PIN (random if omitted)
     #[arg(long)]
@@ -51,6 +67,39 @@ struct Args {
     /// Default max bandwidth in Mbps (1.0 - 30.0)
     #[arg(long, default_value_t = 8.0)]
     max_mbps: f64,
+
+    /// Automatically open http://127.0.0.1:<port>/ in default browser when ready (default: true)
+    #[arg(long, default_value_t = false, conflicts_with = "no_open")]
+    open: bool,
+
+    /// Do not automatically open the default browser on startup
+    #[arg(long, default_value_t = false)]
+    no_open: bool,
+
+    /// Only open the existing DeskCraft Web UI in default browser and exit
+    #[arg(long, default_value_t = false)]
+    open_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HealthResponse {
+    app: String,
+    version: String,
+    port: u16,
+    pid: u32,
+    host_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LanCandidate {
+    interface: String,
+    ip: Ipv4Addr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedAddresses {
+    lan: Vec<LanCandidate>,
+    tailscale: Vec<LanCandidate>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +121,7 @@ enum ClipboardCommand {
 
 struct SharedState {
     pin: String,
+    port: u16,
     host_name: String,
     config: RwLock<StreamQualityConfig>,
     displays: RwLock<Vec<DisplayDescriptor>>,
@@ -95,25 +145,203 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
-fn detect_ips() -> (Option<String>, Option<String>) {
-    let mut lan = None;
-    let mut tailscale = None;
+fn is_rfc1918_private(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    (oct[0] == 10)
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 192 && oct[1] == 168)
+}
+
+fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 100 && (64..=127).contains(&oct[1])
+}
+
+fn is_benchmark_or_special(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    // 198.18.0.0/15 (Meta/Clash TUN), 169.254.0.0/16 (link-local), 127.0.0.0/8 (loopback)
+    (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+}
+
+fn is_virtual_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let blocked = [
+        "meta", "clash", "mihomo", "sing-box", "singbox", "v2ray", "xray",
+        "tun", "tap", "utun", "tailscale", "wireguard", "wg", "wintun",
+        "wsl", "hyper-v", "vethernet", "vmware", "vmnet", "vbox", "virtual",
+        "docker", "podman", "br-", "veth", "cni", "flannel", "calico",
+        "zerotier", "zt", "hamachi", "radmin", "npcap", "loopback", "lo",
+        "anpi", "awdl", "llw", "bridge", "ap1",
+    ];
+    blocked.iter().any(|kw| {
+        if *kw == "lo" || *kw == "wg" || *kw == "zt" {
+            lower == *kw || lower.starts_with(&format!("{kw}0")) || lower.starts_with(&format!("{kw}1"))
+        } else {
+            lower.contains(kw)
+        }
+    })
+}
+
+fn lan_interface_priority(name: &str, ip: Ipv4Addr) -> (u8, u8) {
+    let lower = name.to_ascii_lowercase();
+    let iface_rank = if lower.contains("wlan") || lower.contains("wi-fi") || lower.contains("wifi") || lower == "en0" {
+        0
+    } else if lower.contains("ethernet") || lower.contains("以太网") || lower.starts_with("eth") || lower.starts_with("enp") || lower.starts_with("en") {
+        1
+    } else {
+        2
+    };
+    let oct = ip.octets();
+    let subnet_rank = if oct[0] == 192 && oct[1] == 168 {
+        0
+    } else if oct[0] == 10 {
+        1
+    } else {
+        2
+    };
+    (iface_rank, subnet_rank)
+}
+
+fn classify_interfaces(entries: &[(String, Ipv4Addr)]) -> DetectedAddresses {
+    let mut lan = Vec::new();
+    let mut tailscale = Vec::new();
+
+    for (name, ip) in entries {
+        if is_tailscale_cgnat(*ip) {
+            if !tailscale.iter().any(|c: &LanCandidate| c.ip == *ip) {
+                tailscale.push(LanCandidate { interface: name.clone(), ip: *ip });
+            }
+            continue;
+        }
+        if is_benchmark_or_special(*ip) {
+            continue;
+        }
+        if !is_rfc1918_private(*ip) {
+            continue;
+        }
+        if is_virtual_interface_name(name) {
+            continue;
+        }
+        if !lan.iter().any(|c: &LanCandidate| c.ip == *ip) {
+            lan.push(LanCandidate { interface: name.clone(), ip: *ip });
+        }
+    }
+
+    lan.sort_by_key(|c| lan_interface_priority(&c.interface, c.ip));
+    DetectedAddresses { lan, tailscale }
+}
+
+fn detect_addresses() -> DetectedAddresses {
+    let mut raw = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if let IpAddr::V4(v4) = iface.ip() {
-                if v4.is_loopback() || v4.is_link_local() {
-                    continue;
-                }
-                let oct = v4.octets();
-                if oct[0] == 100 && (64..=127).contains(&oct[1]) {
-                    tailscale = Some(v4.to_string());
-                } else if lan.is_none() {
-                    lan = Some(v4.to_string());
-                }
+                raw.push((iface.name, v4));
             }
         }
     }
-    (lan, tailscale)
+    classify_interfaces(&raw)
+}
+
+fn resolve_bind_ip(bind: &str, interface_opt: Option<&str>) -> Result<IpAddr, String> {
+    if let Some(iface_name) = interface_opt {
+        let target_lower = iface_name.trim().to_ascii_lowercase();
+        let ifaces = if_addrs::get_if_addrs().map_err(|e| format!("无法枚举本机网卡: {e}"))?;
+        for iface in ifaces {
+            if let IpAddr::V4(v4) = iface.ip() {
+                if iface.name.to_ascii_lowercase() == target_lower {
+                    return Ok(IpAddr::V4(v4));
+                }
+            }
+        }
+        return Err(format!("未找到名为 \"{iface_name}\" 的 IPv4 网卡"));
+    }
+    bind.trim()
+        .parse::<IpAddr>()
+        .map_err(|_| format!("无效的 --bind 地址: \"{bind}\"（例如 0.0.0.0 或 192.168.1.162）"))
+}
+
+fn open_in_browser(url: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd").args(["/C", "start", "", url]).spawn().is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(url).spawn().is_ok()
+    }
+}
+
+/// Probes http://127.0.0.1:<port>/health to check if an existing DeskCraft instance is already running.
+fn probe_existing_deskcraft(port: u16) -> Option<HealthResponse> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    let (_, body) = buf.split_once("\r\n\r\n")?;
+    let parsed: HealthResponse = serde_json::from_str(body.trim()).ok()?;
+    if parsed.app == "deskcraft-agent" {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// Best-effort lookup of the process currently occupying a TCP port (for clear error messages).
+fn describe_port_owner(port: u16) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("netstat").args(["-ano", "-p", "TCP"]).output().ok()?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let needle = format!(":{port} ");
+        for line in txt.lines() {
+            if line.contains(&needle) && line.contains("LISTENING") {
+                if let Some(pid) = line.split_whitespace().last() {
+                    let pname = Command::new("tasklist")
+                        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                        .output()
+                        .ok()
+                        .and_then(|o| {
+                            let s = String::from_utf8_lossy(&o.stdout);
+                            s.split(',').next().map(|v| v.trim_matches('"').to_string())
+                        })
+                        .unwrap_or_else(|| "unknown".into());
+                    return Some(format!("PID {pid} ({pname})"));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = Command::new("lsof")
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-F", "pc"])
+            .output()
+            .ok()?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut pid = None;
+        let mut cmd = None;
+        for line in txt.lines() {
+            if let Some(v) = line.strip_prefix('p') {
+                pid = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix('c') {
+                cmd = Some(v.to_string());
+            }
+        }
+        pid.map(|p| format!("PID {p} ({})", cmd.unwrap_or_else(|| "unknown".into())))
+    }
 }
 
 fn probe_displays() -> (Vec<DisplayDescriptor>, Vec<CachedMonitorRect>) {
@@ -310,6 +538,16 @@ async fn index_handler() -> Html<&'static str> {
     Html(WEB_HTML)
 }
 
+async fn health_handler(State(state): State<Arc<SharedState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        app: "deskcraft-agent".into(),
+        version: AGENT_VERSION.into(),
+        port: state.port,
+        pid: std::process::id(),
+        host_name: state.host_name.clone(),
+    })
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<SharedState>>) -> axum::response::Response {
     ws.max_message_size(2 * 1024 * 1024)
         .max_frame_size(2 * 1024 * 1024)
@@ -431,7 +669,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                     Ok(frame) => {
                         match tokio::time::timeout(Duration::from_secs(2), sender.send(Message::Binary((*frame).clone()))).await {
                             Ok(Ok(())) => {}
-                            _ => break, // Disconnect stalled client
+                            _ => break,
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -457,6 +695,56 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    let local_url = format!("http://127.0.0.1:{}/", args.port);
+    let should_open_browser = !args.no_open;
+
+    // --open-only: just open the control page and exit
+    if args.open_only {
+        println!("[DeskCraft] 正在打开本机控制页: {local_url}");
+        let _ = open_in_browser(&local_url);
+        return;
+    }
+
+    let bind_ip = match resolve_bind_ip(&args.bind, args.interface.as_deref()) {
+        Ok(ip) => ip,
+        Err(msg) => {
+            eprintln!("[DeskCraft ERROR] {msg}");
+            std::process::exit(2);
+        }
+    };
+    let bind_addr = SocketAddr::new(bind_ip, args.port);
+
+    // Step 1: Bind port FIRST before printing Ready banner or spawning workers!
+    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::AddrInUse {
+                if let Some(existing) = probe_existing_deskcraft(args.port) {
+                    println!(
+                        "[DeskCraft] 检测到已有 DeskCraft v{} 实例正在监听端口 {} (PID {}, 主机: {})。",
+                        existing.version, existing.port, existing.pid, existing.host_name
+                    );
+                    if should_open_browser {
+                        println!("[DeskCraft] 已直接为您打开控制页: {local_url}");
+                        let _ = open_in_browser(&local_url);
+                    } else {
+                        println!("[DeskCraft] 请在浏览器打开: {local_url}");
+                    }
+                    let _ = std::io::stdout().flush();
+                    return;
+                }
+                let owner = describe_port_owner(args.port).unwrap_or_else(|| "未知进程".into());
+                eprintln!("[DeskCraft ERROR] 端口 {} 已被其他程序占用（{}），无法启动。", args.port, owner);
+                eprintln!("  建议命令: deskcraft-agent --port {}", args.port.saturating_add(1));
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            }
+            eprintln!("[DeskCraft ERROR] 绑定 {} 失败: {}", bind_addr, err);
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
+    };
+
     let pin = args.pin.unwrap_or_else(|| format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999)));
     let host_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -472,7 +760,6 @@ async fn main() {
         display_index: 0,
     };
 
-    let (descs, rects) = probe_displays();
     let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(4);
     let (ctrl_tx, _) = broadcast::channel::<String>(32);
     let input_tx = spawn_input_worker();
@@ -480,10 +767,11 @@ async fn main() {
 
     let state = Arc::new(SharedState {
         pin: pin.clone(),
+        port: args.port,
         host_name: host_name.clone(),
         config: RwLock::new(init_cfg),
-        displays: RwLock::new(descs),
-        monitor_rects: RwLock::new(rects),
+        displays: RwLock::new(Vec::new()),
+        monitor_rects: RwLock::new(vec![CachedMonitorRect { x: 0, y: 0, width: 1920, height: 1080 }]),
         video_tx,
         ctrl_tx,
         input_tx,
@@ -492,14 +780,35 @@ async fn main() {
         last_clipboard_norm: Mutex::new(String::new()),
     });
 
-    // Dedicated Persistent Clipboard Thread (preserves Linux X11 ownership & avoids 400ms handle churn)
+    // Spawn HTTP + WebSocket server immediately on the already-bound listener!
+    let app = Router::new()
+        .route("/", get(index_handler))
+        .route("/health", get(health_handler))
+        .route("/ws", get(ws_handler))
+        .with_state(state.clone());
+
+    let server_handle = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("[DeskCraft ERROR] 服务异常退出: {e}");
+        }
+    });
+
+    // Probe displays asynchronously in background so startup/readiness is instant (0ms block!)
+    let init_disp_state = state.clone();
+    tokio::spawn(async move {
+        if let Ok((d, r)) = tokio::task::spawn_blocking(probe_displays).await {
+            *init_disp_state.displays.write().await = d;
+            *init_disp_state.monitor_rects.write().await = r;
+        }
+    });
+
+    // Dedicated Persistent Clipboard Thread
     let clip_state = state.clone();
     std::thread::Builder::new()
         .name("deskcraft-clipboard".into())
         .spawn(move || {
             let mut cb = arboard::Clipboard::new().ok();
             loop {
-                // Drain any remote clipboard writes immediately
                 while let Ok(ClipboardCommand::SetRemoteText(txt)) = clip_rx.try_recv() {
                     if cb.is_none() {
                         cb = arboard::Clipboard::new().ok();
@@ -540,7 +849,7 @@ async fn main() {
         })
         .expect("spawn clipboard worker");
 
-    // Periodic display geometry refresh (every 4s while clients connected)
+    // Periodic display refresh while clients connected
     let disp_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(4));
@@ -556,7 +865,7 @@ async fn main() {
         }
     });
 
-    // Adaptive Screen Capture Loop (only captures when >= 1 client is connected!)
+    // Adaptive Screen Capture Loop
     let cap_state = state.clone();
     tokio::spawn(async move {
         let mut cur_quality: u8 = 72;
@@ -605,26 +914,73 @@ async fn main() {
         }
     });
 
-    let app = Router::new()
-        .route("/", get(index_handler))
-        .route("/ws", get(ws_handler))
-        .with_state(state.clone());
-
-    let (lan_ip, ts_ip) = detect_ips();
-    println!("====================================================");
-    println!("  DeskCraft Cross-Platform Host Agent v1.0.0 ({})", std::env::consts::OS);
-    println!("  主机名称 : {}", host_name);
-    println!("  6 位 PIN : {}", pin);
-    if let Some(ip) = &lan_ip {
-        println!("  局域网直连: http://{}:{}", ip, args.port);
+    // Wait briefly until server task is actively serving /health before printing Ready banner!
+    for _ in 0..20 {
+        if probe_existing_deskcraft(args.port).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    if let Some(ip) = &ts_ip {
-        println!("  Tailscale: http://{}:{}", ip, args.port);
-    }
-    println!("  说明: 可用 Mac 版 DeskCraft.app 原生连接，或任意浏览器打开上述网址控制");
-    println!("====================================================");
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind port");
-    axum::serve(listener, app).await.expect("Server error");
+    let addrs = detect_addresses();
+    println!("====================================================");
+    println!("  [已就绪] DeskCraft Host Agent v{} ({})", AGENT_VERSION, std::env::consts::OS);
+    println!("  主机名称  : {}", host_name);
+    println!("  监听地址  : {}", bind_addr);
+    println!("  6 位 PIN  : {}", pin);
+    println!("  本机控制页: {}", local_url);
+    if addrs.lan.is_empty() {
+        println!("  局域网直连: (未检测到真实私网网卡)");
+    } else {
+        for c in &addrs.lan {
+            println!("  局域网直连 [{}]: http://{}:{}", c.interface, c.ip, args.port);
+        }
+    }
+    for c in &addrs.tailscale {
+        println!("  Tailscale [{}]: http://{}:{}", c.interface, c.ip, args.port);
+    }
+    println!("  说明: 可用 Mac 版 DeskCraft.app 原生连接，或浏览器打开上方地址控制");
+    println!("====================================================");
+    let _ = std::io::stdout().flush();
+
+    if should_open_browser {
+        let _ = open_in_browser(&local_url);
+    }
+
+    let _ = server_handle.await;
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::*;
+
+    #[test]
+    fn test_filters_meta_tun_and_virtual_nics() {
+        let sample = vec![
+            ("Meta".to_string(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("Tailscale".to_string(), Ipv4Addr::new(100, 79, 14, 34)),
+            ("vEthernet (WSL)".to_string(), Ipv4Addr::new(172, 24, 16, 1)),
+            ("VMware Network Adapter VMnet8".to_string(), Ipv4Addr::new(192, 168, 159, 1)),
+            ("WLAN".to_string(), Ipv4Addr::new(192, 168, 1, 162)),
+            ("Loopback Pseudo-Interface 1".to_string(), Ipv4Addr::new(127, 0, 0, 1)),
+        ];
+        let detected = classify_interfaces(&sample);
+        assert_eq!(detected.lan.len(), 1);
+        assert_eq!(detected.lan[0].interface, "WLAN");
+        assert_eq!(detected.lan[0].ip, Ipv4Addr::new(192, 168, 1, 162));
+        assert_eq!(detected.tailscale.len(), 1);
+        assert_eq!(detected.tailscale[0].ip, Ipv4Addr::new(100, 79, 14, 34));
+    }
+
+    #[test]
+    fn test_multiple_real_lan_nics_sorted_and_listed() {
+        let sample = vec![
+            ("Ethernet".to_string(), Ipv4Addr::new(10, 0, 0, 5)),
+            ("WLAN".to_string(), Ipv4Addr::new(192, 168, 1, 162)),
+        ];
+        let detected = classify_interfaces(&sample);
+        assert_eq!(detected.lan.len(), 2);
+        assert_eq!(detected.lan[0].interface, "WLAN");
+        assert_eq!(detected.lan[1].interface, "Ethernet");
+    }
 }
