@@ -1,8 +1,12 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 mod autostart;
 mod clash_fix;
 mod h264_enc;
 mod mcp;
 mod protocol;
+#[cfg(target_os = "windows")]
+mod win_gui;
 
 use h264_enc::{fast_frame_fingerprint, DirtyGridTracker, H264SoftwareEncoder};
 
@@ -185,6 +189,8 @@ struct PinRefreshResponse {
     pin: String,
 }
 
+type FocusCallback = Arc<dyn Fn() -> bool + Send + Sync>;
+
 struct SharedState {
     pin: RwLock<String>,
     port: u16,
@@ -201,6 +207,68 @@ struct SharedState {
     clipboard_sync_enabled: AtomicBool,
     auth_guard: Mutex<(u32, Option<Instant>)>,
     last_clipboard_norm: Mutex<String>,
+    focus_callback: Mutex<Option<FocusCallback>>,
+}
+
+impl SharedState {
+    #[cfg(target_os = "windows")]
+    fn set_focus_callback(&self, cb: FocusCallback) {
+        *self.focus_callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    fn trigger_focus(&self) -> bool {
+        let cb = self
+            .focus_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match cb {
+            Some(f) => f(),
+            None => false,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_attach_parent_console<'a, I>(args: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut has_mcp = false;
+    let mut has_cli_action = false;
+    for arg in args {
+        match arg {
+            "--mcp" => has_mcp = true,
+            "--fix-clash"
+            | "--install-autostart"
+            | "--uninstall-autostart"
+            | "--open-only"
+            | "--version"
+            | "-V"
+            | "--help"
+            | "-h" => has_cli_action = true,
+            _ => {}
+        }
+    }
+    has_cli_action && !has_mcp
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli() {
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    if should_attach_parent_console(raw_args.iter().map(|s| s.as_str())) {
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -404,6 +472,30 @@ fn probe_existing_deskcraft(probe_ip: IpAddr, port: u16) -> Option<HealthRespons
     } else {
         None
     }
+}
+
+fn post_local_focus(probe_ip: IpAddr, port: u16) -> Option<bool> {
+    let addr = SocketAddr::new(probe_ip, port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let host_hdr = match probe_ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    let req = format!(
+        "POST /api/local-focus HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::with_capacity(1024);
+    let _ = stream.take(8 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (hdr, body) = text.split_once("\r\n\r\n")?;
+    if !hdr.starts_with("HTTP/1.1 200") && !hdr.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    Some(val.get("focused").and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 /// Best-effort lookup of the process currently occupying a TCP port (for clear error messages).
@@ -800,6 +892,17 @@ async fn local_fix_clash_handler(
     }
 }
 
+async fn local_focus_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    let focused = state.trigger_focus();
+    Json(serde_json::json!({ "ok": focused, "focused": focused })).into_response()
+}
+
 async fn local_pin_refresh_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<SharedState>>,
@@ -1008,8 +1111,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_cli();
+
     let args = Args::parse();
 
     if args.mcp {
@@ -1079,14 +1184,21 @@ async fn main() {
         && std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty();
     let should_open_browser = !args.no_open && (!is_headless_linux || args.open);
 
-    // --open-only: verify existing DeskCraft instance and open browser
+    // --open-only: verify existing DeskCraft instance and focus window / open browser
     if args.open_only {
         if let Some(existing) = probe_existing_deskcraft(probe_ip, args.port) {
-            println!(
-                "[DeskCraft] 正在打开已有 DeskCraft v{} 控制页 (PID {}): {}",
-                existing.version, existing.pid, local_url
-            );
-            let _ = open_in_browser(&local_url);
+            if post_local_focus(probe_ip, args.port) == Some(true) {
+                println!(
+                    "[DeskCraft] 已唤醒已有 DeskCraft v{} 桌面窗口 (PID {})。",
+                    existing.version, existing.pid
+                );
+            } else {
+                println!(
+                    "[DeskCraft] 正在打开已有 DeskCraft v{} 控制页 (PID {}): {}",
+                    existing.version, existing.pid, local_url
+                );
+                let _ = open_in_browser(&local_url);
+            }
             return;
         }
         eprintln!("[DeskCraft ERROR] 未检测到运行中的 DeskCraft 实例 ({local_url})");
@@ -1105,10 +1217,15 @@ async fn main() {
         None => format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999)),
     };
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("create tokio runtime");
+
     let bind_addr = SocketAddr::new(bind_ip, args.port);
 
     // Step 1: Bind port FIRST before printing Ready banner or spawning workers!
-    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+    let listener = match rt.block_on(tokio::net::TcpListener::bind(bind_addr)) {
         Ok(l) => l,
         Err(err) => {
             if err.kind() == std::io::ErrorKind::AddrInUse {
@@ -1118,8 +1235,12 @@ async fn main() {
                         existing.version, existing.port, existing.pid, existing.host_name
                     );
                     if should_open_browser {
-                        println!("[DeskCraft] 已直接为您打开控制页: {local_url}");
-                        let _ = open_in_browser(&local_url);
+                        if post_local_focus(probe_ip, args.port) == Some(true) {
+                            println!("[DeskCraft] 已将运行中的 DeskCraft 窗口唤回前台。");
+                        } else {
+                            println!("[DeskCraft] 已直接为您打开控制页: {local_url}");
+                            let _ = open_in_browser(&local_url);
+                        }
                     } else {
                         println!("[DeskCraft] 请在浏览器打开: {local_url}");
                     }
@@ -1173,6 +1294,7 @@ async fn main() {
         clipboard_sync_enabled: AtomicBool::new(true),
         auth_guard: Mutex::new((0, None)),
         last_clipboard_norm: Mutex::new(String::new()),
+        focus_callback: Mutex::new(None),
     });
 
     // Spawn HTTP + WebSocket server immediately on the already-bound listener!
@@ -1180,13 +1302,14 @@ async fn main() {
         .route("/", get(index_handler))
         .route("/health", get(health_handler))
         .route("/api/local-info", get(local_info_handler))
+        .route("/api/local-focus", post(local_focus_handler))
         .route("/api/local-pin/refresh", post(local_pin_refresh_handler))
         .route("/api/local-config", post(local_config_handler))
         .route("/api/local-fix-clash", post(local_fix_clash_handler))
         .route("/ws", get(ws_handler))
         .with_state(state.clone());
 
-    let server_handle = tokio::spawn(async move {
+    let server_handle = rt.spawn(async move {
         if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
             eprintln!("[DeskCraft ERROR] 服务异常退出: {e}");
         }
@@ -1194,7 +1317,7 @@ async fn main() {
 
     // Probe displays asynchronously in background so startup/readiness is instant (0ms block!)
     let init_disp_state = state.clone();
-    tokio::spawn(async move {
+    rt.spawn(async move {
         if let Ok((d, r)) = tokio::task::spawn_blocking(probe_displays).await {
             *init_disp_state.displays.write().await = d;
             *init_disp_state.monitor_rects.write().await = r;
@@ -1252,7 +1375,7 @@ async fn main() {
 
     // Periodic display refresh while clients connected
     let disp_state = state.clone();
-    tokio::spawn(async move {
+    rt.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(4));
         loop {
             interval.tick().await;
@@ -1379,12 +1502,14 @@ async fn main() {
         .expect("spawn capture worker");
 
     // Wait briefly until server task is actively serving /health before printing Ready banner!
-    for _ in 0..20 {
-        if probe_existing_deskcraft(probe_ip, args.port).is_some() {
-            break;
+    rt.block_on(async {
+        for _ in 0..20 {
+            if probe_existing_deskcraft(probe_ip, args.port).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    });
 
     let addrs = detect_addresses();
     println!("====================================================");
@@ -1407,11 +1532,20 @@ async fn main() {
     println!("====================================================");
     let _ = std::io::stdout().flush();
 
-    if should_open_browser {
-        let _ = open_in_browser(&local_url);
+    #[cfg(target_os = "windows")]
+    {
+        let _keep_rt = rt;
+        let _ = server_handle;
+        win_gui::run_windows_gui(local_url, state, args.no_open);
     }
 
-    let _ = server_handle.await;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if should_open_browser {
+            let _ = open_in_browser(&local_url);
+        }
+        let _ = rt.block_on(server_handle);
+    }
 }
 
 #[cfg(test)]
@@ -1446,5 +1580,68 @@ mod addr_tests {
         assert_eq!(detected.lan.len(), 2);
         assert_eq!(detected.lan[0].interface, "WLAN");
         assert_eq!(detected.lan[1].interface, "Ethernet");
+    }
+
+    #[test]
+    fn test_cli_console_attachment_rules() {
+        assert!(!should_attach_parent_console([]));
+        assert!(!should_attach_parent_console(["--port", "17900"]));
+        assert!(!should_attach_parent_console(["--port", "17900", "--no-open"]));
+        assert!(!should_attach_parent_console(["--mcp"]));
+        assert!(!should_attach_parent_console(["--mcp", "--version"]));
+        assert!(should_attach_parent_console(["--fix-clash"]));
+        assert!(should_attach_parent_console(["--install-autostart", "--port", "17900"]));
+        assert!(should_attach_parent_console(["--uninstall-autostart"]));
+        assert!(should_attach_parent_console(["--version"]));
+        assert!(should_attach_parent_console(["-V"]));
+        assert!(should_attach_parent_console(["--help"]));
+        assert!(should_attach_parent_console(["-h"]));
+    }
+
+    #[tokio::test]
+    async fn test_local_focus_handler_loopback_and_remote_rejection() {
+        let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(1);
+        let (ctrl_tx, _) = broadcast::channel::<String>(1);
+        let (input_tx, _input_rx) = std_mpsc::channel::<InputCommand>();
+        let (clip_tx, _clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(1);
+
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_clone = triggered.clone();
+
+        let state = Arc::new(SharedState {
+            pin: RwLock::new("123456".into()),
+            port: 17900,
+            host_name: "test-host".into(),
+            config: RwLock::new(StreamQualityConfig::default()),
+            displays: RwLock::new(Vec::new()),
+            monitor_rects: RwLock::new(Vec::new()),
+            video_tx,
+            ctrl_tx,
+            input_tx,
+            clip_tx,
+            active_clients: AtomicUsize::new(0),
+            force_keyframe: AtomicBool::new(false),
+            clipboard_sync_enabled: AtomicBool::new(true),
+            auth_guard: Mutex::new((0, None)),
+            last_clipboard_norm: Mutex::new(String::new()),
+            focus_callback: Mutex::new(Some(Arc::new(move || {
+                triggered_clone.store(true, Ordering::SeqCst);
+                true
+            }))),
+        });
+
+        let remote_addr: SocketAddr = "192.168.1.50:55555".parse().unwrap();
+        let remote_resp = local_focus_handler(ConnectInfo(remote_addr), State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+        assert!(!triggered.load(Ordering::SeqCst));
+
+        let local_addr: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        let local_resp = local_focus_handler(ConnectInfo(local_addr), State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        assert!(triggered.load(Ordering::SeqCst));
     }
 }

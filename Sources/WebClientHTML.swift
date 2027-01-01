@@ -168,6 +168,29 @@ enum WebClientHTML {
     background: rgba(24,28,36,0.94); border: 1px solid rgba(255,255,255,0.15);
     padding: 7px 14px; border-radius: 999px; font-size: 12px; display: none; z-index: 60;
   }
+  .helpBtn {
+    width: 28px; height: 28px; padding: 0; border-radius: 999px; font-weight: 700; font-size: 13px;
+  }
+  #helpModalOverlay {
+    position: fixed; inset: 0; z-index: 70;
+    background: rgba(6, 8, 12, 0.72); backdrop-filter: blur(6px);
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+  }
+  .helpModal {
+    width: 480px; max-width: 96vw; max-height: 86vh; overflow-y: auto;
+    background: var(--chrome); border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+  }
+  .helpHeader {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+  }
+  .helpBody { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+  .helpCard {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 11px; padding: 12px 13px;
+  }
+  .helpCardTitle { font-size: 12.5px; font-weight: 700; color: var(--text); margin-bottom: 5px; }
+  .helpCardBody { font-size: 11.5px; color: var(--muted); line-height: 1.55; }
 </style>
 </head>
 <body>
@@ -228,6 +251,7 @@ enum WebClientHTML {
   let showFineQuality = false;
   let showGeekAddress = false;
   let showManualClient = false;
+  let showHelpModal = false;
   let lastConnectError = '';
 
   function escHtml(s) {
@@ -414,7 +438,10 @@ enum WebClientHTML {
           <button id="tabHost" class="segBtn ${activeHubTab==='host'?'active':''}">让别人连我</button>
           <button id="tabClient" class="segBtn ${activeHubTab==='client'?'active':''}">我要连别人</button>
         </div>
-        <button id="btnToggleAdv" class="btn sm ${showAdvancedSettings ? 'active' : ''}">⚙️ 高级设置</button>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button id="btnHelpFaq" class="btn sm helpBtn" title="常见问题" aria-label="常见问题">?</button>
+          <button id="btnToggleAdv" class="btn sm ${showAdvancedSettings ? 'active' : ''}">⚙️ 高级设置</button>
+        </div>
       </div>
       <div class="hubBody">
         ${activeHubTab === 'host' ? `
@@ -543,10 +570,47 @@ enum WebClientHTML {
           </div>
         ` : ''}
       </div>
+      ${showHelpModal ? `
+        <div id="helpModalOverlay">
+          <div class="helpModal" role="dialog" aria-modal="true" aria-label="常见问题与小贴士">
+            <div class="helpHeader">
+              <div style="font-size:14px;font-weight:700;display:flex;align-items:center;gap:8px">
+                <span style="color:var(--accent)">?</span>常见问题与小贴士
+              </div>
+              <button id="btnCloseHelp" class="btn primary sm">知道了</button>
+            </div>
+            <div class="helpBody">
+              <div class="helpCard">
+                <div class="helpCardTitle">⌨️ 打字突然变成组合键（如按 U 变 Command+U）？</div>
+                <div class="helpCardBody">DeskCraft 已内置防卡键保护：切窗、失焦、关闭程序或断线都会自动松开 Ctrl / Command / Alt / Shift。若偶发异常，轻按一下 Ctrl 键即可瞬间恢复。</div>
+              </div>
+              <div class="helpCard">
+                <div class="helpCardTitle">🌐 连不上或画面卡顿怎么办？</div>
+                <div class="helpCardBody">请确认两台电脑在同一局域网或都已登录 Tailscale。若开了梯子/代理导致绕路，点右上角「⚙️ 高级设置 → 一键配置 Clash 直连」即可恢复高速直连。</div>
+              </div>
+              <div class="helpCard">
+                <div class="helpCardTitle">✨ 画面不够清晰或想更省流量？</div>
+                <div class="helpCardBody">默认已开启「办公均衡 + 局部省流」（静止画面零流量）。在「⚙️ 高级设置」里可随时无感切换流畅优先或清晰优先。</div>
+              </div>
+              <div class="helpCard">
+                <div class="helpCardTitle">⏻ 人不在家，电脑重启或误关窗口怎么不断线？</div>
+                <div class="helpCardBody">Windows 关闭主窗口默认隐藏到右下角系统托盘（不会断开远程连接），可右键托盘退出；运行安装脚本或命令行 <code>--install-autostart</code> 即可开机静默上线。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ` : ''}
     `;
 
     $('tabHost').onclick = () => { activeHubTab = 'host'; lastConnectError = ''; renderHub(); };
     $('tabClient').onclick = () => { activeHubTab = 'client'; lastConnectError = ''; renderHub(); };
+    $('btnHelpFaq').onclick = () => { showHelpModal = true; renderHub(); };
+    if (showHelpModal) {
+      $('btnCloseHelp').onclick = () => { showHelpModal = false; renderHub(); };
+      $('helpModalOverlay').onclick = e => {
+        if (e.target === $('helpModalOverlay')) { showHelpModal = false; renderHub(); }
+      };
+    }
     $('btnToggleAdv').onclick = () => { showAdvancedSettings = !showAdvancedSettings; renderHub(); };
 
     if (activeHubTab === 'host') {
