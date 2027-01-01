@@ -72,37 +72,48 @@ enum WebSocketCodec {
     }
 
     struct DecodedFrame {
+        var fin: Bool
         var opcode: UInt8
         var payload: Data
     }
 
+    static let maxPayloadBytes: UInt64 = 32 * 1024 * 1024
+
+    enum PopResult {
+        case needMore
+        case frame(DecodedFrame)
+        case protocolError
+    }
+
     /// Parses one complete WebSocket frame from buffer if available, consuming bytes from buffer.
-    static func popFrame(from buffer: inout Data) -> DecodedFrame? {
-        guard buffer.count >= 2 else { return nil }
-        let b0 = buffer[buffer.startIndex]
-        let b1 = buffer[buffer.startIndex + 1]
+    static func popFrame(from buffer: inout Data) -> PopResult {
+        guard buffer.count >= 2 else { return .needMore }
+        let base = buffer.startIndex
+        let b0 = buffer[base]
+        let b1 = buffer[base + 1]
+        let fin = (b0 & 0x80) != 0
         let opcode = b0 & 0x0F
         let masked = (b1 & 0x80) != 0
         var payloadLen = UInt64(b1 & 0x7F)
         var offset = 2
 
         if payloadLen == 126 {
-            guard buffer.count >= offset + 2 else { return nil }
-            payloadLen = UInt64(buffer.subdata(in: (buffer.startIndex + offset)..<(buffer.startIndex + offset + 2))
+            guard buffer.count >= offset + 2 else { return .needMore }
+            payloadLen = UInt64(buffer.subdata(in: (base + offset)..<(base + offset + 2))
                 .withUnsafeBytes { $0.load(as: UInt16.self).bigEndian })
             offset += 2
         } else if payloadLen == 127 {
-            guard buffer.count >= offset + 8 else { return nil }
-            payloadLen = buffer.subdata(in: (buffer.startIndex + offset)..<(buffer.startIndex + offset + 8))
+            guard buffer.count >= offset + 8 else { return .needMore }
+            payloadLen = buffer.subdata(in: (base + offset)..<(base + offset + 8))
                 .withUnsafeBytes { $0.load(as: UInt64.self).bigEndian }
             offset += 8
         }
 
+        if payloadLen > maxPayloadBytes { return .protocolError }
         let maskLen = masked ? 4 : 0
         let totalLen = offset + maskLen + Int(payloadLen)
-        guard buffer.count >= totalLen else { return nil }
+        guard buffer.count >= totalLen else { return .needMore }
 
-        let base = buffer.startIndex
         var payload = buffer.subdata(in: (base + offset + maskLen)..<(base + totalLen))
         if masked {
             let mask = [
@@ -120,7 +131,7 @@ enum WebSocketCodec {
             }
         }
         buffer.removeFirst(totalLen)
-        return DecodedFrame(opcode: opcode, payload: payload)
+        return .frame(DecodedFrame(fin: fin, opcode: opcode, payload: payload))
     }
 }
 
@@ -129,13 +140,26 @@ enum WebSocketCodec {
 final class HostPeerConnection: @unchecked Sendable {
     let id = UUID()
     let connection: NWConnection
-    var isWebSocket = false
-    var isAuthenticated = false
+    private let stateLock = NSLock()
+    private var _isWebSocket = false
+    private var _isAuthenticated = false
+    private var didDisconnect = false
     var clientName: String = "Client"
     private var rxBuffer = Data()
+    private var fragmentOpcode: UInt8? = nil
+    private var fragmentBuffer = Data()
     private var isSendingVideo = false
     private var pendingVideoData: Data?
     private let sendLock = NSLock()
+
+    var isWebSocket: Bool {
+        get { stateLock.withLock { _isWebSocket } }
+        set { stateLock.withLock { _isWebSocket = newValue } }
+    }
+    var isAuthenticated: Bool {
+        get { stateLock.withLock { _isAuthenticated } }
+        set { stateLock.withLock { _isAuthenticated = newValue } }
+    }
 
     var onControlMessage: ((HostPeerConnection, ControlEnvelope) -> Void)?
     var onDisconnect: ((HostPeerConnection) -> Void)?
@@ -144,12 +168,23 @@ final class HostPeerConnection: @unchecked Sendable {
         self.connection = connection
     }
 
+    private func fireDisconnectOnce() {
+        let shouldFire = stateLock.withLock { () -> Bool in
+            if didDisconnect { return false }
+            didDisconnect = true
+            return true
+        }
+        if shouldFire {
+            onDisconnect?(self)
+        }
+    }
+
     func start(queue: DispatchQueue) {
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .failed, .cancelled:
-                self.onDisconnect?(self)
+                self.fireDisconnectOnce()
             default:
                 break
             }
@@ -162,8 +197,18 @@ final class HostPeerConnection: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                if self.rxBuffer.count + data.count > 32 * 1024 * 1024 {
+                    self.connection.cancel()
+                    self.fireDisconnectOnce()
+                    return
+                }
                 self.rxBuffer.append(data)
                 if !self.isWebSocket {
+                    if self.rxBuffer.count > 16 * 1024 && self.rxBuffer.range(of: Data("\r\n\r\n".utf8)) == nil {
+                        self.connection.cancel()
+                        self.fireDisconnectOnce()
+                        return
+                    }
                     self.handleHTTPHandshake()
                 } else {
                     self.handleWebSocketFrames()
@@ -171,7 +216,7 @@ final class HostPeerConnection: @unchecked Sendable {
             }
             if isComplete || error != nil {
                 self.connection.cancel()
-                self.onDisconnect?(self)
+                self.fireDisconnectOnce()
             } else {
                 self.receiveLoop()
             }
@@ -223,21 +268,54 @@ final class HostPeerConnection: @unchecked Sendable {
     }
 
     private func handleWebSocketFrames() {
-        while let frame = WebSocketCodec.popFrame(from: &rxBuffer) {
-            switch frame.opcode {
-            case 0x1: // Text JSON control message
-                if let env = try? JSONDecoder().decode(ControlEnvelope.self, from: frame.payload) {
-                    onControlMessage?(self, env)
-                }
-            case 0x8: // Close
-                connection.cancel()
-                onDisconnect?(self)
+        while true {
+            switch WebSocketCodec.popFrame(from: &rxBuffer) {
+            case .needMore:
                 return
-            case 0x9: // Ping -> Pong
-                let pong = WebSocketCodec.encodeFrame(opcode: 0xA, payload: frame.payload)
-                connection.send(content: pong, completion: .contentProcessed { _ in })
-            default:
-                break
+            case .protocolError:
+                connection.cancel()
+                fireDisconnectOnce()
+                return
+            case .frame(let frame):
+                switch frame.opcode {
+                case 0x8: // Close
+                    connection.cancel()
+                    fireDisconnectOnce()
+                    return
+                case 0x9: // Ping -> Pong (allowed mid-fragment per RFC 6455)
+                    let pong = WebSocketCodec.encodeFrame(opcode: 0xA, payload: frame.payload)
+                    connection.send(content: pong, completion: .contentProcessed { _ in })
+                case 0xA: // Pong
+                    break
+                case 0x1, 0x2:
+                    if frame.fin {
+                        if frame.opcode == 0x1, let env = try? JSONDecoder().decode(ControlEnvelope.self, from: frame.payload) {
+                            onControlMessage?(self, env)
+                        }
+                    } else {
+                        fragmentOpcode = frame.opcode
+                        fragmentBuffer = frame.payload
+                    }
+                case 0x0: // Continuation frame
+                    if let op = fragmentOpcode {
+                        if fragmentBuffer.count + frame.payload.count > 32 * 1024 * 1024 {
+                            connection.cancel()
+                            fireDisconnectOnce()
+                            return
+                        }
+                        fragmentBuffer.append(frame.payload)
+                        if frame.fin {
+                            let full = fragmentBuffer
+                            fragmentBuffer.removeAll(keepingCapacity: false)
+                            fragmentOpcode = nil
+                            if op == 0x1, let env = try? JSONDecoder().decode(ControlEnvelope.self, from: full) {
+                                onControlMessage?(self, env)
+                            }
+                        }
+                    }
+                default:
+                    break
+                }
             }
         }
     }
@@ -397,11 +475,17 @@ final class LANPeerBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDeleg
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        resolving.removeAll { $0 === service || $0.name == service.name }
         foundMap.removeValue(forKey: service.name)
         onPeersUpdated?(Array(foundMap.values).sorted { $0.name < $1.name })
     }
 
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        resolving.removeAll { $0 === sender }
+    }
+
     func netServiceDidResolveAddress(_ sender: NetService) {
+        defer { resolving.removeAll { $0 === sender } }
         guard let addresses = sender.addresses else { return }
         for addrData in addresses {
             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -454,6 +538,7 @@ final class DeskCraftClientSession: ObservableObject {
         statusText = "正在连接 \(cleanHost):\(port)…"
         activeConfig = initialConfig
         let task = URLSession.shared.webSocketTask(with: url)
+        task.maximumMessageSize = 32 * 1024 * 1024
         wsTask = task
         task.resume()
 

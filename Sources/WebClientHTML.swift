@@ -140,6 +140,7 @@ enum WebClientHTML {
   let ws = null;
   let authed = false;
   let decoder = null;
+  let lastSpsPpsKey = '';
   let supportsWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
   let currentConfig = {
     resolution: '1080p',
@@ -173,8 +174,27 @@ enum WebClientHTML {
     }
   }
 
+  function copyTextRobust(txt) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(txt);
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        ok ? resolve() : reject(new Error('execCommand copy failed'));
+      } catch (e) { reject(e); }
+    });
+  }
+
   function setupH264Decoder(sps, pps) {
-    if (!supportsWebCodecs) return;
+    if (!supportsWebCodecs || !sps || sps.length < 4) return;
     try {
       if (decoder) { try { decoder.close(); } catch {} }
       const avcC = buildAvcC(sps, pps);
@@ -252,13 +272,18 @@ enum WebClientHTML {
     }
 
     if (ftype === 0x01 && supportsWebCodecs) {
+      if (payload.length < 4) return;
       const sLen = (payload[0] << 8) | payload[1];
+      if (payload.length < 4 + sLen) return;
       const sps = payload.slice(2, 2 + sLen);
       const pOff = 2 + sLen;
       const pLen = (payload[pOff] << 8) | payload[pOff + 1];
+      if (payload.length < pOff + 2 + pLen) return;
       const pps = payload.slice(pOff + 2, pOff + 2 + pLen);
       const avcc = payload.slice(pOff + 2 + pLen);
-      if (!decoder || decoder.state !== 'configured') {
+      const keyStr = Array.from(sps).join(',') + '|' + Array.from(pps).join(',');
+      if (!decoder || decoder.state !== 'configured' || keyStr !== lastSpsPpsKey) {
+        lastSpsPpsKey = keyStr;
         setupH264Decoder(sps, pps);
       }
       if (decoder && decoder.state === 'configured') {
@@ -283,7 +308,8 @@ enum WebClientHTML {
 
     ws.onmessage = async ev => {
       if (typeof ev.data === 'string') {
-        const msg = JSON.parse(ev.data);
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === 'auth_ok') {
           authed = true;
           if (msg.config) currentConfig = msg.config;
@@ -302,7 +328,7 @@ enum WebClientHTML {
         } else if (msg.type === 'clipboard_sync' && typeof msg.text === 'string') {
           remoteClipboardText = msg.text;
           if (currentConfig.clipboardSync) {
-            navigator.clipboard?.writeText(msg.text).then(
+            copyTextRobust(msg.text).then(
               () => showToast('📋 已同步远端剪贴板'),
               () => showToast('📋 收到远端剪贴板（点顶部「剪贴板同步」复制）')
             );
@@ -358,7 +384,12 @@ enum WebClientHTML {
     if (now - lastMoveSent < 12) return;
     lastMoveSent = now;
     const p = normPos(ev);
-    sendCtrl({ type: 'input_mouse', action: 'move', x: p.x, y: p.y });
+    if (ev.buttons) {
+      const btn = (ev.buttons & 2) ? 2 : ((ev.buttons & 4) ? 1 : 0);
+      sendCtrl({ type: 'input_mouse', action: 'drag', button: btn, x: p.x, y: p.y });
+    } else {
+      sendCtrl({ type: 'input_mouse', action: 'move', x: p.x, y: p.y });
+    }
   });
   canvas.addEventListener('pointerdown', ev => {
     if (!authed) return;
@@ -376,10 +407,15 @@ enum WebClientHTML {
     if (!authed) return;
     ev.preventDefault();
     const p = normPos(ev);
-    sendCtrl({ type: 'input_scroll', x: p.x, y: p.y, deltaX: ev.deltaX, deltaY: ev.deltaY });
+    const mult = ev.deltaMode === 1 ? 20 : 1;
+    sendCtrl({ type: 'input_scroll', x: p.x, y: p.y, deltaX: ev.deltaX * mult, deltaY: ev.deltaY * mult });
   }, { passive: false });
 
   window.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && activePopover) {
+      togglePopover(activePopover);
+      return;
+    }
     if (!authed || activePopover) return;
     ev.preventDefault();
     sendCtrl({
@@ -485,7 +521,7 @@ enum WebClientHTML {
       showToast('📤 已推送到远端剪贴板');
     };
     $('copyRemote').onclick = () => {
-      navigator.clipboard?.writeText($('clipBox').value).then(
+      copyTextRobust($('clipBox').value).then(
         () => showToast('📋 已复制到本机剪贴板'),
         () => showToast('⚠️ 浏览器限制，请手动全选复制')
       );

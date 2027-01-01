@@ -50,8 +50,9 @@ final class DeskCraftStore: ObservableObject {
     }
 
     private func wireCallbacks() {
-        capture.onPacket = { [weak self] pkt in
-            self?.server.broadcastVideo(pkt)
+        let srv = self.server
+        capture.onPacket = { pkt in
+            srv.broadcastVideo(pkt)
         }
         capture.onDisplaysUpdated = { [weak self] ds in
             Task { @MainActor in self?.localDisplays = ds }
@@ -197,8 +198,10 @@ final class DeskCraftStore: ObservableObject {
                 peer.isAuthenticated = true
                 peer.clientName = env.clientName ?? "Client"
                 server.notifyAuthChanged()
-                if let reqCfg = env.config {
+                if let reqCfg = env.config, reqCfg.codec != hostConfig.codec {
                     hostConfig.codec = reqCfg.codec
+                    let updated = hostConfig
+                    Task { await capture.updateConfigLive(updated) }
                 }
                 peer.sendControl(ControlEnvelope(
                     type: "auth_ok",
@@ -316,7 +319,7 @@ struct RemoteViewportNSView: NSViewRepresentable {
     let frameImage: CGImage?
     let onMouse: (String, Double, Double, Int) -> Void
     let onScroll: (Double, Double) -> Void
-    let onKey: (Int, Bool, Bool, Bool, Bool, Bool) -> Void
+    let onKey: (Int, String?, String?, Bool, Bool, Bool, Bool, Bool) -> Void
 
     func makeNSView(context: Context) -> InteractiveRemoteCanvas {
         let v = InteractiveRemoteCanvas()
@@ -339,7 +342,7 @@ final class InteractiveRemoteCanvas: NSView {
     var frameImage: CGImage?
     var onMouse: ((String, Double, Double, Int) -> Void)?
     var onScroll: ((Double, Double) -> Void)?
-    var onKey: ((Int, Bool, Bool, Bool, Bool, Bool) -> Void)?
+    var onKey: ((Int, String?, String?, Bool, Bool, Bool, Bool, Bool) -> Void)?
     private var trackingArea: NSTrackingArea?
     private var lastMoveTime: TimeInterval = 0
 
@@ -400,8 +403,36 @@ final class InteractiveRemoteCanvas: NSView {
         let (x, y) = normalizedPoint(for: event)
         onMouse?("move", x, y, 0)
     }
-    override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
-    override func rightMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseDragged(with event: NSEvent) {
+        let now = CACurrentMediaTime()
+        if now - lastMoveTime < 0.012 { return }
+        lastMoveTime = now
+        let (x, y) = normalizedPoint(for: event)
+        onMouse?("drag", x, y, 0)
+    }
+    override func rightMouseDragged(with event: NSEvent) {
+        let now = CACurrentMediaTime()
+        if now - lastMoveTime < 0.012 { return }
+        lastMoveTime = now
+        let (x, y) = normalizedPoint(for: event)
+        onMouse?("drag", x, y, 2)
+    }
+    override func otherMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let (x, y) = normalizedPoint(for: event)
+        onMouse?("down", x, y, 1)
+    }
+    override func otherMouseUp(with event: NSEvent) {
+        let (x, y) = normalizedPoint(for: event)
+        onMouse?("up", x, y, 1)
+    }
+    override func otherMouseDragged(with event: NSEvent) {
+        let now = CACurrentMediaTime()
+        if now - lastMoveTime < 0.012 { return }
+        lastMoveTime = now
+        let (x, y) = normalizedPoint(for: event)
+        onMouse?("drag", x, y, 1)
+    }
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let (x, y) = normalizedPoint(for: event)
@@ -421,15 +452,18 @@ final class InteractiveRemoteCanvas: NSView {
         onMouse?("up", x, y, 2)
     }
     override func scrollWheel(with event: NSEvent) {
-        onScroll?(Double(event.scrollingDeltaX), Double(event.scrollingDeltaY))
+        let mult: Double = event.hasPreciseScrollingDeltas ? 1.0 : 20.0
+        onScroll?(Double(event.scrollingDeltaX) * mult, Double(event.scrollingDeltaY) * mult)
     }
     override func keyDown(with event: NSEvent) {
         let m = event.modifierFlags
-        onKey?(Int(event.keyCode), true, m.contains(.shift), m.contains(.control), m.contains(.option), m.contains(.command))
+        let vk = Int(event.keyCode)
+        onKey?(vk, event.charactersIgnoringModifiers, RemoteInputInjector.macVKToJSCode(vk), true, m.contains(.shift), m.contains(.control), m.contains(.option), m.contains(.command))
     }
     override func keyUp(with event: NSEvent) {
         let m = event.modifierFlags
-        onKey?(Int(event.keyCode), false, m.contains(.shift), m.contains(.control), m.contains(.option), m.contains(.command))
+        let vk = Int(event.keyCode)
+        onKey?(vk, event.charactersIgnoringModifiers, RemoteInputInjector.macVKToJSCode(vk), false, m.contains(.shift), m.contains(.control), m.contains(.option), m.contains(.command))
     }
 }
 
@@ -944,8 +978,8 @@ struct DeskCraftRootView: View {
                 onScroll: { dx, dy in
                     client.sendControl(ControlEnvelope(type: "input_scroll", deltaX: dx, deltaY: dy))
                 },
-                onKey: { keyCode, down, s, c, a, m in
-                    client.sendControl(ControlEnvelope(type: "input_key", keyCode: keyCode, isDown: down, shift: s, ctrl: c, alt: a, meta: m))
+                onKey: { keyCode, keyStr, jsCode, down, s, c, a, m in
+                    client.sendControl(ControlEnvelope(type: "input_key", keyCode: keyCode, key: keyStr, code: jsCode, isDown: down, shift: s, ctrl: c, alt: a, meta: m))
                 }
             )
             .ignoresSafeArea()
@@ -1118,8 +1152,12 @@ enum DeskCraftEntry {
         let accept = WebSocketCodec.acceptKey(for: "dGhlIHNhbXBsZSBub25jZQ==")
         assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 accept key mismatch: \(accept)")
         var wsBuf = WebSocketCodec.encodeFrame(opcode: 0x1, payload: Data("hello".utf8))
-        let popped = WebSocketCodec.popFrame(from: &wsBuf)
-        assert(popped?.opcode == 0x1 && popped?.payload == Data("hello".utf8) && wsBuf.isEmpty)
+        if case .frame(let popped) = WebSocketCodec.popFrame(from: &wsBuf) {
+            assert(popped.fin && popped.opcode == 0x1 && popped.payload == Data("hello".utf8) && wsBuf.isEmpty)
+        } else {
+            fputs("FAIL: ws popFrame\n", stderr)
+            exit(1)
+        }
 
         // 3. Real VideoToolbox H.264 hardware encoding test on a synthetic 640x360 pixel buffer
         let enc = H264HardwareEncoder()

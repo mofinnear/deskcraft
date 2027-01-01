@@ -17,8 +17,11 @@ jobs:
       - name: Build Universal macOS DeskCraft.app & DMG
         run: |
           chmod +x build_deskcraft.sh
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$VERSION" == "main" || -z "$VERSION" ]]; then VERSION="1.0.0"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="1.0.0"
+          fi
           ./build_deskcraft.sh --release "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
@@ -48,10 +51,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux X11/Clipboard build deps
+      - name: Install Linux PipeWire/X11/Clipboard build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxrandr-dev libdbus-1-dev libxtst-dev libxdo-dev pkg-config
+          sudo apt-get install -y \
+            libpipewire-0.3-dev libclang-dev libgbm-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libxrandr-dev libdbus-1-dev libxtst-dev libxdo-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - name: Test & Build Ubuntu deskcraft-agent
         working-directory: agent-rs

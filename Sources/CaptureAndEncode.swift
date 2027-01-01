@@ -4,6 +4,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -73,16 +74,18 @@ final class H264HardwareEncoder: @unchecked Sendable {
     var onEncodedPacket: ((BinaryVideoPacket) -> Void)?
 
     func configure(width: Int32, height: Int32, fps: Int, maxBitrateMbps: Double) {
-        lock.lock()
-        defer { lock.unlock() }
         let bps = max(500_000, Int(maxBitrateMbps * 1_000_000))
+        var oldSession: VTCompressionSession? = nil
+        lock.lock()
         if session != nil && self.width == width && self.height == height {
             self.fps = fps
             self.maxBitrateBps = bps
             applyRateProperties()
+            lock.unlock()
             return
         }
-        invalidateLocked()
+        oldSession = session
+        session = nil
         self.width = max(2, (width / 2) * 2)
         self.height = max(2, (height / 2) * 2)
         self.fps = max(5, fps)
@@ -102,14 +105,21 @@ final class H264HardwareEncoder: @unchecked Sendable {
             refcon: nil,
             compressionSessionOut: &sess
         )
-        guard status == noErr, let s = sess else { return }
-        session = s
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
-        applyRateProperties()
-        VTCompressionSessionPrepareToEncodeFrames(s)
+        if status == noErr, let s = sess {
+            session = s
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+            applyRateProperties()
+            VTCompressionSessionPrepareToEncodeFrames(s)
+        }
+        lock.unlock()
+
+        if let old = oldSession {
+            VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(old)
+        }
     }
 
     private func applyRateProperties() {
@@ -189,15 +199,12 @@ final class H264HardwareEncoder: @unchecked Sendable {
 
     func flushAndInvalidate() {
         lock.lock()
-        invalidateLocked()
+        let old = session
+        session = nil
         lock.unlock()
-    }
-
-    private func invalidateLocked() {
-        if let s = session {
+        if let s = old {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(s)
-            session = nil
         }
     }
 }
@@ -214,8 +221,8 @@ final class H264HardwareDecoder: @unchecked Sendable {
 
     func decode(packet: BinaryVideoPacket, onFrame: @escaping @Sendable (CGImage) -> Void) {
         if packet.type == .jpegFrame {
-            if let nsImg = NSImage(data: packet.payload),
-               let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            if let src = CGImageSourceCreateWithData(packet.payload as CFData, nil),
+               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
                 onFrame(cg)
             }
             return
@@ -334,14 +341,16 @@ final class H264HardwareDecoder: @unchecked Sendable {
 
     func reset() {
         lock.lock()
-        if let s = session {
-            VTDecompressionSessionInvalidate(s)
-            session = nil
-        }
+        let old = session
+        session = nil
         formatDesc = nil
         lastSPS = nil
         lastPPS = nil
         lock.unlock()
+        if let s = old {
+            VTDecompressionSessionWaitForAsynchronousFrames(s)
+            VTDecompressionSessionInvalidate(s)
+        }
     }
 }
 
@@ -352,7 +361,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private let encoder = H264HardwareEncoder()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let captureQueue = DispatchQueue(label: "io.github.mofinnear.deskcraft.capture", qos: .userInteractive)
-    private var currentConfig = StreamQualityConfig()
+    private let configLock = NSLock()
+    private var _currentConfig = StreamQualityConfig()
+    private var currentConfig: StreamQualityConfig {
+        get { configLock.withLock { _currentConfig } }
+        set { configLock.withLock { _currentConfig = newValue } }
+    }
     private var displays: [SCDisplay] = []
     private var activeDisplayFrame: CGRect = .zero
 
@@ -495,13 +509,20 @@ enum RemoteInputInjector {
         let py = bounds.origin.y + CGFloat(min(1, max(0, normY))) * bounds.height
         let pt = CGPoint(x: px, y: py)
 
-        let cgBtn: CGMouseButton = (button == 2 || button == 1) ? .right : .left
+        let cgBtn: CGMouseButton
+        switch button {
+        case 1: cgBtn = .center
+        case 2: cgBtn = .right
+        default: cgBtn = .left
+        }
         let evType: CGEventType
         switch action {
         case "down":
-            evType = (cgBtn == .right) ? .rightMouseDown : .leftMouseDown
+            evType = (cgBtn == .right) ? .rightMouseDown : (cgBtn == .center ? .otherMouseDown : .leftMouseDown)
         case "up":
-            evType = (cgBtn == .right) ? .rightMouseUp : .leftMouseUp
+            evType = (cgBtn == .right) ? .rightMouseUp : (cgBtn == .center ? .otherMouseUp : .leftMouseUp)
+        case "drag":
+            evType = (cgBtn == .right) ? .rightMouseDragged : (cgBtn == .center ? .otherMouseDragged : .leftMouseDragged)
         default:
             evType = .mouseMoved
         }
@@ -513,8 +534,8 @@ enum RemoteInputInjector {
 
     static func injectScroll(deltaX: Double, deltaY: Double) {
         guard AXIsProcessTrusted() else { return }
-        let dy = Int32(max(-120, min(120, -deltaY)))
-        let dx = Int32(max(-120, min(120, -deltaX)))
+        let dy = Int32(max(-160, min(160, -deltaY)))
+        let dx = Int32(max(-160, min(160, -deltaX)))
         if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
             ev.post(tap: .cghidEventTap)
         }
@@ -522,7 +543,8 @@ enum RemoteInputInjector {
 
     static func injectKey(keyCode: Int?, jsCode: String?, isDown: Bool, shift: Bool, ctrl: Bool, alt: Bool, meta: Bool) {
         guard AXIsProcessTrusted() else { return }
-        guard let vk = (keyCode.map { CGKeyCode($0) }) ?? mapJSCodeToMacVK(jsCode ?? "") else { return }
+        let vkFromCode = jsCode.flatMap { mapJSCodeToMacVK($0) }
+        guard let vk = vkFromCode ?? keyCode.map({ CGKeyCode($0) }) else { return }
         if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: isDown) {
             var flags: CGEventFlags = []
             if shift { flags.insert(.maskShift) }
@@ -534,18 +556,31 @@ enum RemoteInputInjector {
         }
     }
 
+    static func macVKToJSCode(_ vk: Int) -> String? {
+        for (code, mapped) in jsCodeToMacVKTable where Int(mapped) == vk {
+            return code
+        }
+        return nil
+    }
+
+    private static let jsCodeToMacVKTable: [String: CGKeyCode] = [
+        "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7,
+        "KeyC": 8, "KeyV": 9, "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14, "KeyR": 15,
+        "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21,
+        "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
+        "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32, "BracketLeft": 33,
+        "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37, "KeyJ": 38, "Quote": 39, "KeyK": 40,
+        "Semicolon": 41, "Backslash": 42, "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46,
+        "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53,
+        "MetaLeft": 55, "ShiftLeft": 56, "CapsLock": 57, "AltLeft": 58, "ControlLeft": 59,
+        "ShiftRight": 60, "AltRight": 61, "ControlRight": 62, "MetaRight": 54,
+        "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97,
+        "F7": 98, "F8": 100, "F9": 101, "F10": 109, "F11": 103, "F12": 111,
+        "Home": 115, "PageUp": 116, "Delete": 117, "End": 119, "PageDown": 121,
+        "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
+    ]
+
     private static func mapJSCodeToMacVK(_ code: String) -> CGKeyCode? {
-        let map: [String: CGKeyCode] = [
-            "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7,
-            "KeyC": 8, "KeyV": 9, "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14, "KeyR": 15,
-            "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21,
-            "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
-            "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32, "BracketLeft": 33,
-            "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37, "KeyJ": 38, "Quote": 39, "KeyK": 40,
-            "Semicolon": 41, "Backslash": 42, "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46,
-            "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53,
-            "Delete": 117, "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
-        ]
-        return map[code]
+        jsCodeToMacVKTable[code]
     }
 }
