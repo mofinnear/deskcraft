@@ -3,10 +3,11 @@ mod protocol;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        ConnectInfo, State,
     },
-    response::Html,
-    routing::get,
+    http::StatusCode,
+    response::{Html, IntoResponse},
+    routing::{get, post},
     Json, Router,
 };
 use clap::Parser;
@@ -119,8 +120,35 @@ enum ClipboardCommand {
     SetRemoteText(String),
 }
 
-struct SharedState {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointItem {
+    interface: String,
+    ip: String,
+    url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalHostInfo {
+    version: String,
+    host_name: String,
+    os: String,
     pin: String,
+    port: u16,
+    active_clients: usize,
+    lan_addresses: Vec<EndpointItem>,
+    tailscale_addresses: Vec<EndpointItem>,
+    config: StreamQualityConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PinRefreshResponse {
+    pin: String,
+}
+
+struct SharedState {
+    pin: RwLock<String>,
     port: u16,
     host_name: String,
     config: RwLock<StreamQualityConfig>,
@@ -654,6 +682,84 @@ async fn health_handler(State(state): State<Arc<SharedState>>) -> Json<HealthRes
     })
 }
 
+async fn local_info_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    let detected = detect_addresses();
+    let lan_addresses = detected
+        .lan
+        .into_iter()
+        .map(|c| EndpointItem {
+            interface: c.interface,
+            ip: c.ip.to_string(),
+            url: format!("http://{}:{}/", c.ip, state.port),
+        })
+        .collect();
+    let tailscale_addresses = detected
+        .tailscale
+        .into_iter()
+        .map(|c| EndpointItem {
+            interface: c.interface,
+            ip: c.ip.to_string(),
+            url: format!("http://{}:{}/", c.ip, state.port),
+        })
+        .collect();
+    let info = LocalHostInfo {
+        version: AGENT_VERSION.into(),
+        host_name: state.host_name.clone(),
+        os: std::env::consts::OS.into(),
+        pin: state.pin.read().await.clone(),
+        port: state.port,
+        active_clients: state.active_clients.load(Ordering::Relaxed),
+        lan_addresses,
+        tailscale_addresses,
+        config: state.config.read().await.clone(),
+    };
+    Json(info).into_response()
+}
+
+async fn local_pin_refresh_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    let new_pin = format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999));
+    *state.pin.write().await = new_pin.clone();
+    Json(PinRefreshResponse { pin: new_pin }).into_response()
+}
+
+async fn local_config_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+    Json(mut cfg): Json<StreamQualityConfig>,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    cfg.codec = "jpeg".into();
+    cfg.fps = cfg.fps.clamp(5, 60);
+    cfg.max_bitrate_mbps = cfg.max_bitrate_mbps.clamp(1.0, 30.0);
+    let disp_count = state.monitor_rects.read().await.len().max(1);
+    cfg.display_index = cfg.display_index.min(disp_count - 1);
+    state.clipboard_sync_enabled.store(cfg.clipboard_sync, Ordering::Relaxed);
+    *state.config.write().await = cfg.clone();
+    let sync = ControlEnvelope {
+        msg_type: "stream_config".into(),
+        config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    if let Ok(j) = serde_json::to_string(&sync) {
+        let _ = state.ctrl_tx.send(j);
+    }
+    Json(cfg).into_response()
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<SharedState>>) -> axum::response::Response {
     ws.max_message_size(2 * 1024 * 1024)
         .max_frame_size(2 * 1024 * 1024)
@@ -695,7 +801,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 break;
                             }
                             let pin = env.pin.unwrap_or_default();
-                            if constant_time_eq(pin.trim(), &state.pin) {
+                            let expected_pin = state.pin.read().await.clone();
+                            if constant_time_eq(pin.trim(), &expected_pin) {
                                 {
                                     let mut guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.0 = 0;
@@ -919,7 +1026,7 @@ async fn main() {
     let (clip_tx, clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(32);
 
     let state = Arc::new(SharedState {
-        pin: pin.clone(),
+        pin: RwLock::new(pin.clone()),
         port: args.port,
         host_name: host_name.clone(),
         config: RwLock::new(init_cfg),
@@ -939,11 +1046,14 @@ async fn main() {
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/health", get(health_handler))
+        .route("/api/local-info", get(local_info_handler))
+        .route("/api/local-pin/refresh", post(local_pin_refresh_handler))
+        .route("/api/local-config", post(local_config_handler))
         .route("/ws", get(ws_handler))
         .with_state(state.clone());
 
     let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
             eprintln!("[DeskCraft ERROR] 服务异常退出: {e}");
         }
     });
