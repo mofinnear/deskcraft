@@ -29,4 +29,4 @@ cd agent-rs && cargo build --release
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[AI Equilibrium License 1.0 (AEL-1.0)](https://github.com/mofinnear/ai-equilibrium-license) — see [LICENSE](LICENSE).
