@@ -1056,18 +1056,93 @@ final class DeskCraftClientSession: ObservableObject {
     private var frameCounter = 0
     private var byteCounter = 0
     private var statsTimer: Timer?
+    private var lastKeyframeRequestAt: Date = .distantPast
     var onRemoteClipboard: ((String) -> Void)?
+
+    init() {
+        decoder.onNeedKeyframe = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isConnected else { return }
+                let now = Date()
+                guard now.timeIntervalSince(self.lastKeyframeRequestAt) >= 1.0 else { return }
+                self.lastKeyframeRequestAt = now
+                self.sendControl(ControlEnvelope(type: "request_keyframe"))
+            }
+        }
+    }
 
     func connectAuto(hosts: [String], port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
         let cleaned = hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard let first = cleaned.first else {
+        var unique: [String] = []
+        for h in cleaned where !unique.contains(h) {
+            unique.append(h)
+        }
+        guard let first = unique.first else {
             statusText = "无效地址"
             return
         }
-        pendingFallbackHosts = Array(cleaned.dropFirst())
         pendingPort = port
         pendingPin = pin
-        connectSingle(host: first, port: port, pin: pin, initialConfig: initialConfig)
+        if unique.count == 1 {
+            pendingFallbackHosts = []
+            connectSingle(host: first, port: port, pin: pin, initialConfig: initialConfig)
+            return
+        }
+
+        disconnect(clearFallbacks: true)
+        activeConfig = initialConfig
+        let probeSid = UUID()
+        sessionId = probeSid
+        statusText = "正在并发探测最优线路 (\(unique.joined(separator: ", ")))…"
+
+        Task { @MainActor [weak self] in
+            guard let self, self.sessionId == probeSid else { return }
+            if let winner = await self.raceHealthiestHost(hosts: unique, port: port) {
+                guard self.sessionId == probeSid else { return }
+                self.pendingFallbackHosts = unique.filter { $0 != winner }
+                self.connectSingle(host: winner, port: port, pin: pin, initialConfig: initialConfig)
+            } else {
+                guard self.sessionId == probeSid else { return }
+                self.pendingFallbackHosts = Array(unique.dropFirst())
+                self.connectSingle(host: first, port: port, pin: pin, initialConfig: initialConfig)
+            }
+        }
+    }
+
+    private func raceHealthiestHost(hosts: [String], port: UInt16) async -> String? {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 1.8
+        cfg.timeoutIntervalForResource = 1.8
+        let urlSession = URLSession(configuration: cfg)
+        defer { urlSession.invalidateAndCancel() }
+
+        return await withTaskGroup(of: String?.self) { group in
+            for host in hosts {
+                group.addTask {
+                    guard let url = URL(string: "http://\(host):\(port)/health") else { return nil }
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "GET"
+                    req.timeoutInterval = 1.8
+                    do {
+                        let (_, response) = try await urlSession.data(for: req)
+                        if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                            return host
+                        }
+                    } catch {
+                        return nil
+                    }
+                    return nil
+                }
+            }
+            for await winner in group {
+                if let winner {
+                    group.cancelAll()
+                    return winner
+                }
+            }
+            return nil
+        }
     }
 
     func connect(host: String, port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
@@ -1112,6 +1187,7 @@ final class DeskCraftClientSession: ObservableObject {
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         decoder.reset()
+        lastKeyframeRequestAt = .distantPast
         isConnected = false
         currentFrame = nil
         liveFPS = 0

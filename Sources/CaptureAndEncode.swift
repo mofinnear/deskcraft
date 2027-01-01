@@ -213,6 +213,7 @@ final class H264HardwareDecoder: @unchecked Sendable {
     private var lastPPS: Data?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let lock = NSLock()
+    var onNeedKeyframe: (() -> Void)?
 
     func decode(packet: BinaryVideoPacket, onFrame: @escaping @Sendable (CGImage) -> Void) {
         if packet.type == .jpegFrame {
@@ -236,7 +237,9 @@ final class H264HardwareDecoder: @unchecked Sendable {
             }
         }
         guard let sess = session, let fmt = formatDesc else {
+            let needCb = (packet.type == .h264Delta) ? onNeedKeyframe : nil
             lock.unlock()
+            needCb?()
             return
         }
         lock.unlock()

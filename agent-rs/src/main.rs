@@ -24,7 +24,10 @@ use clap::Parser;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use futures_util::{SinkExt, StreamExt};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage};
-use protocol::{encode_video_packet, ControlEnvelope, DisplayDescriptor, StreamQualityConfig, FRAME_TYPE_JPEG};
+use protocol::{
+    encode_video_packet, ControlEnvelope, DisplayDescriptor, StreamQualityConfig, FRAME_TYPE_H264_KEY,
+    FRAME_TYPE_JPEG,
+};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -204,6 +207,7 @@ struct SharedState {
     clip_tx: std_mpsc::SyncSender<ClipboardCommand>,
     active_clients: AtomicUsize,
     force_keyframe: AtomicBool,
+    last_keyframe: RwLock<Option<Arc<Vec<u8>>>>,
     clipboard_sync_enabled: AtomicBool,
     auth_guard: Mutex<(u32, Option<Instant>)>,
     last_clipboard_norm: Mutex<String>,
@@ -297,7 +301,9 @@ fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
 fn is_benchmark_or_special(ip: Ipv4Addr) -> bool {
     let oct = ip.octets();
     // 198.18.0.0/15 (Meta/Clash TUN), 169.254.0.0/16 (link-local), 127.0.0.0/8 (loopback)
+    // 192.168.56.0/24 (VirtualBox Host-Only)
     (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        || (oct[0] == 192 && oct[1] == 168 && oct[2] == 56)
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_unspecified()
@@ -309,7 +315,7 @@ fn is_virtual_interface_name(name: &str) -> bool {
     let blocked = [
         "meta", "clash", "mihomo", "sing-box", "singbox", "v2ray", "xray",
         "tun", "tap", "utun", "tailscale", "wireguard", "wg", "wintun",
-        "wsl", "hyper-v", "vethernet", "vmware", "vmnet", "vbox", "virtual",
+        "wsl", "hyper-v", "vethernet", "vmware", "vmnet", "virtualbox", "vbox", "virtual",
         "docker", "podman", "br-", "veth", "cni", "flannel", "calico",
         "zerotier", "zt", "hamachi", "radmin", "npcap", "loopback", "lo",
         "anpi", "awdl", "llw", "bridge", "ap1",
@@ -994,7 +1000,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 }
                                 authed = true;
                                 state.active_clients.fetch_add(1, Ordering::Relaxed);
-                                state.force_keyframe.store(true, Ordering::Relaxed);
                                 let cfg = state.config.read().await.clone();
                                 let displays = state.displays.read().await.clone();
                                 let reply = ControlEnvelope {
@@ -1006,7 +1011,25 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                     ..Default::default()
                                 };
                                 if let Ok(j) = serde_json::to_string(&reply) {
-                                    let _ = sender.send(Message::Text(j)).await;
+                                    if !matches!(
+                                        tokio::time::timeout(Duration::from_secs(10), sender.send(Message::Text(j))).await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                state.force_keyframe.store(true, Ordering::Relaxed);
+                                if let Some(cached_kf) = state.last_keyframe.read().await.clone() {
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            sender.send(Message::Binary((*cached_kf).clone())),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        break;
+                                    }
                                 }
                             } else {
                                 {
@@ -1069,6 +1092,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                             });
                             let _ = state.input_tx.send(InputCommand::Event { env, bounds });
                         }
+                        "request_keyframe" if authed => {
+                            state.force_keyframe.store(true, Ordering::Relaxed);
+                        }
                         "ping" if authed => {
                             let pong = ControlEnvelope {
                                 msg_type: "pong".into(),
@@ -1086,7 +1112,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
             vid = video_rx.recv(), if authed => {
                 match vid {
                     Ok(frame) => {
-                        match tokio::time::timeout(Duration::from_secs(2), sender.send(Message::Binary((*frame).clone()))).await {
+                        match tokio::time::timeout(Duration::from_secs(10), sender.send(Message::Binary((*frame).clone()))).await {
                             Ok(Ok(())) => {}
                             _ => break,
                         }
@@ -1097,7 +1123,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
             }
             ctrl = ctrl_rx.recv(), if authed => {
                 if let Ok(txt) = ctrl {
-                    if tokio::time::timeout(Duration::from_secs(2), sender.send(Message::Text(txt))).await.is_err() {
+                    if tokio::time::timeout(Duration::from_secs(10), sender.send(Message::Text(txt))).await.is_err() {
                         break;
                     }
                 }
@@ -1291,6 +1317,7 @@ fn main() {
         clip_tx,
         active_clients: AtomicUsize::new(0),
         force_keyframe: AtomicBool::new(true),
+        last_keyframe: RwLock::new(None),
         clipboard_sync_enabled: AtomicBool::new(true),
         auth_guard: Mutex::new((0, None)),
         last_clipboard_norm: Mutex::new(String::new()),
@@ -1415,7 +1442,7 @@ fn main() {
                 let cfg = cap_state.config.blocking_read().clone();
                 let frame_interval = Duration::from_millis((1000 / cfg.fps.clamp(5, 60)) as u64);
                 let started = Instant::now();
-                let want_key = cap_state.force_keyframe.swap(false, Ordering::Relaxed);
+                let want_key = cap_state.force_keyframe.load(Ordering::Relaxed);
 
                 // Reuse cached Monitor handle (only re-enumerate on display switch or error!)
                 let need_refresh = match &cached_mon {
@@ -1490,7 +1517,14 @@ fn main() {
                 if let Some(pkt) = pkt_opt {
                     last_bytes = pkt.len();
                     last_sent_at = Instant::now();
-                    let _ = cap_state.video_tx.send(Arc::new(pkt));
+                    let arc_pkt = Arc::new(pkt);
+                    if matches!(arc_pkt.get(1).copied(), Some(FRAME_TYPE_H264_KEY) | Some(FRAME_TYPE_JPEG)) {
+                        *cap_state.last_keyframe.blocking_write() = Some(arc_pkt.clone());
+                    }
+                    let _ = cap_state.video_tx.send(arc_pkt);
+                    if want_key {
+                        cap_state.force_keyframe.store(false, Ordering::Relaxed);
+                    }
                 }
 
                 let elapsed = started.elapsed();
@@ -1571,6 +1605,19 @@ mod addr_tests {
     }
 
     #[test]
+    fn test_filters_virtualbox_host_only_subnet() {
+        let sample = vec![
+            ("Ethernet 2".to_string(), Ipv4Addr::new(192, 168, 56, 1)),
+            ("VirtualBox Host-Only Network".to_string(), Ipv4Addr::new(192, 168, 99, 1)),
+            ("WLAN".to_string(), Ipv4Addr::new(192, 168, 1, 162)),
+        ];
+        let detected = classify_interfaces(&sample);
+        assert_eq!(detected.lan.len(), 1);
+        assert_eq!(detected.lan[0].interface, "WLAN");
+        assert_eq!(detected.lan[0].ip, Ipv4Addr::new(192, 168, 1, 162));
+    }
+
+    #[test]
     fn test_multiple_real_lan_nics_sorted_and_listed() {
         let sample = vec![
             ("Ethernet".to_string(), Ipv4Addr::new(10, 0, 0, 5)),
@@ -1621,6 +1668,7 @@ mod addr_tests {
             clip_tx,
             active_clients: AtomicUsize::new(0),
             force_keyframe: AtomicBool::new(false),
+            last_keyframe: RwLock::new(None),
             clipboard_sync_enabled: AtomicBool::new(true),
             auth_guard: Mutex::new((0, None)),
             last_clipboard_norm: Mutex::new(String::new()),
