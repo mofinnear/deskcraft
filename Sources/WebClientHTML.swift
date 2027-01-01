@@ -1,7 +1,7 @@
 import Foundation
 
 /// Self-contained zero-CDN Web / PWA Two-Way DeskCraft Studio served directly by DeskCraft Host.
-/// - On localhost (127.0.0.1): opens the full Two-Way Hub (Tab 1: 本机被控主机, Tab 2: 控制远程电脑 Mac/Win/Ubuntu).
+/// - On localhost (127.0.0.1): opens the minimal v1.3.0 Two-Way Hub (让别人连我 / 我要连别人 + collapsible ⚙️ 高级设置).
 /// - From a remote IP: opens the direct PIN login screen to control that host (never exposes local-only APIs).
 enum WebClientHTML {
     static let page: String = #"""
@@ -10,7 +10,7 @@ enum WebClientHTML {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-<title>DeskCraft — 双向远程桌面工作台</title>
+<title>DeskCraft — 极简远程桌面</title>
 <style>
   :root {
     --bg: #0e1014;
@@ -30,7 +30,6 @@ enum WebClientHTML {
     overflow: hidden;
   }
 
-  /* Two-Way Local Hub & Remote Login Overlay */
   #hubOverlay {
     position: fixed; inset: 0; overflow-y: auto;
     display: flex; align-items: center; justify-content: center; padding: 24px 16px;
@@ -38,17 +37,17 @@ enum WebClientHTML {
     z-index: 50;
   }
   .hubWrap {
-    width: 780px; max-width: 96vw; background: var(--chrome);
+    width: 520px; max-width: 96vw; background: var(--chrome);
     border: 1px solid var(--border); border-radius: 18px; overflow: hidden;
     box-shadow: 0 26px 70px rgba(0,0,0,0.58);
   }
   .hubHeader {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 14px 20px; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.02);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 13px 18px; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.02);
     flex-wrap: wrap;
   }
-  .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 9px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  .brand { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
   .verBadge { font-size: 11px; color: var(--muted); font-weight: 500; }
   .segBar {
     display: inline-flex; gap: 4px; padding: 3px; border-radius: 10px;
@@ -56,36 +55,40 @@ enum WebClientHTML {
   }
   .segBtn {
     border: none; background: transparent; color: var(--muted);
-    padding: 6px 14px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    padding: 6px 13px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer;
   }
   .segBtn.active { background: var(--accent); color: #061418; }
   .hubBody { padding: 20px; }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 700px) { .grid2 { grid-template-columns: 1fr; } }
 
   .card {
     background: var(--elevated); border: 1px solid var(--border);
-    border-radius: 13px; padding: 16px;
+    border-radius: 14px; padding: 18px; margin-bottom: 14px;
   }
+  .card:last-child { margin-bottom: 0; }
   .cardTitle { font-size: 13px; font-weight: 700; margin-bottom: 12px; color: var(--text); display: flex; justify-content: space-between; align-items: center; }
+
+  .pinWrap {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    margin: 6px 0 16px;
+  }
   .pinDisplay {
-    font-size: 32px; font-weight: 800; letter-spacing: 5px; color: var(--accent);
+    font-size: 36px; font-weight: 800; letter-spacing: 6px; color: var(--accent);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    margin: 4px 0 12px;
+    text-align: center;
   }
-  .epItem {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    background: var(--input); border: 1px solid var(--border); border-radius: 9px;
-    padding: 8px 10px; margin-bottom: 8px;
+  .routePill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 13px; border-radius: 999px; font-size: 11.5px; color: rgba(255,255,255,0.78);
+    background: var(--input); border: 1px solid var(--border); margin-bottom: 14px;
   }
-  .epLabel { font-size: 10.5px; color: var(--muted); }
-  .epVal { font-size: 12px; font-family: ui-monospace, Menlo, Consolas, monospace; color: #fff; word-break: break-all; }
+  .routeDot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; }
+
   .sub { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 12px; }
   label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 5px; }
   input, select, textarea {
     width: 100%; background: var(--input); color: var(--text);
     border: 1px solid rgba(255,255,255,0.12); border-radius: 9px;
-    padding: 8px 10px; font-size: 13px; outline: none; user-select: text; -webkit-user-select: text;
+    padding: 9px 11px; font-size: 13px; outline: none; user-select: text; -webkit-user-select: text;
   }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   .btn {
@@ -97,7 +100,9 @@ enum WebClientHTML {
   .btn:hover { opacity: 0.9; }
   .btn.primary { background: var(--accent); color: #061418; border-color: transparent; }
   .btn.sm { padding: 5px 10px; font-size: 11.5px; border-radius: 7px; }
-  .btn.full { width: 100%; margin-top: 12px; padding: 10px; font-size: 13px; }
+  .btn.lg { padding: 11px 16px; font-size: 13.5px; border-radius: 10px; }
+  .btn.full { width: 100%; margin-top: 10px; }
+  .btn.active { border-color: var(--accent); background: rgba(34,199,216,0.16); color: var(--accent); }
   .row { margin-bottom: 11px; }
   .rowHeader { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 5px; color: var(--muted); }
   .rowHeader strong { color: var(--accent); }
@@ -108,6 +113,22 @@ enum WebClientHTML {
     padding: 9px 11px; background: var(--input); border: 1px solid var(--border);
     border-radius: 9px; margin-bottom: 7px;
   }
+  .peerItem:last-child { margin-bottom: 0; }
+  .collapseBtn {
+    background: transparent; border: none; color: var(--muted); font-size: 12px;
+    font-weight: 600; cursor: pointer; padding: 4px 0; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .collapseBtn:hover { color: var(--text); }
+  .presetGrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .presetCard {
+    text-align: left; padding: 9px 10px; border-radius: 10px; cursor: pointer;
+    background: var(--input); border: 1px solid var(--border); color: var(--text);
+  }
+  .presetCard.active { border-color: var(--accent); background: rgba(34,199,216,0.14); }
+  .presetTitle { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .presetCard.active .presetTitle { color: var(--accent); }
+  .presetSub { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; margin-top: 3px; white-space: nowrap; }
+  .epVal { font-size: 11.5px; font-family: ui-monospace, Menlo, Consolas, monospace; color: #fff; word-break: break-all; user-select: text; -webkit-user-select: text; }
 
   /* Connected Remote Desktop HUD */
   #hud {
@@ -184,9 +205,9 @@ enum WebClientHTML {
   let lastSpsPpsKey = '';
   let supportsWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
   let currentConfig = {
-    resolution: '1080p',
-    fps: 60,
-    maxBitrateMbps: 8.0,
+    resolution: '720p',
+    fps: 30,
+    maxBitrateMbps: 3.0,
     codec: supportsWebCodecs ? 'h264' : 'jpeg',
     jpegQuality: 0.72,
     clipboardSync: true,
@@ -203,6 +224,10 @@ enum WebClientHTML {
   let decodingJpeg = false;
   let localInfo = null;
   let activeHubTab = 'host'; // 'host' | 'client'
+  let showAdvancedSettings = false;
+  let showFineQuality = false;
+  let showGeekAddress = false;
+  let showManualClient = false;
   let lastConnectError = '';
 
   function escHtml(s) {
@@ -241,16 +266,71 @@ enum WebClientHTML {
     });
   }
 
-  function loadRecentPeers() {
-    try { return JSON.parse(localStorage.getItem('deskcraft.recentPeers') || '[]'); }
-    catch { return []; }
+  function parseSmartInput(raw) {
+    const t = (raw || '').trim();
+    if (!t) return null;
+    const parts = t.split(/\s+/);
+    let pin = (parts.length >= 2 && /^\d+$/.test(parts[1])) ? parts[1] : null;
+    let alts = [];
+    const cand = parts[0].includes('://') ? parts[0] : ('http://' + parts[0]);
+    try {
+      const u = new URL(cand);
+      if (u.searchParams.get('pin')) pin = u.searchParams.get('pin').trim();
+      if (u.searchParams.get('alt')) {
+        alts = u.searchParams.get('alt').split(',').map(s => s.trim()).filter(Boolean);
+      }
+      return { host: u.hostname, altHosts: alts, port: u.port ? parseInt(u.port, 10) : null, pin };
+    } catch {
+      const cleanHost = parts[0].replace(/^(https?|wss?|deskcraft):\/\//i, '').split('/')[0];
+      return { host: cleanHost, altHosts: [], port: null, pin };
+    }
   }
+
+  function sanitizePeerEntry(p) {
+    if (!p || !p.host) return null;
+    const parsed = parseSmartInput(String(p.host));
+    const cleanHost = (parsed && parsed.host) ? parsed.host : String(p.host).trim();
+    if (!cleanHost) return null;
+    const cleanPort = (parsed && parsed.port) ? parsed.port : (Number(p.port) || 17900);
+    return { host: cleanHost, port: cleanPort, pin: String(p.pin || '').trim() };
+  }
+
+  function loadRecentPeers() {
+    try {
+      const rawList = JSON.parse(localStorage.getItem('deskcraft.recentPeers') || '[]');
+      const cleaned = [];
+      const seen = new Set();
+      let changed = false;
+      for (const item of rawList) {
+        const c = sanitizePeerEntry(item);
+        if (!c) { changed = true; continue; }
+        if (c.host !== item.host || c.port !== Number(item.port)) changed = true;
+        const key = `${c.host.toLowerCase()}:${c.port}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          cleaned.push(c);
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) {
+        localStorage.setItem('deskcraft.recentPeers', JSON.stringify(cleaned.slice(0, 8)));
+      }
+      return cleaned.slice(0, 8);
+    } catch {
+      return [];
+    }
+  }
+
   function saveRecentPeer(host, port, pin) {
-    let list = loadRecentPeers().filter(p => !(p.host === host && String(p.port) === String(port)));
-    list.unshift({ host, port: Number(port) || 17900, pin });
+    const clean = sanitizePeerEntry({ host, port, pin });
+    if (!clean) return;
+    let list = loadRecentPeers().filter(p => !(p.host.toLowerCase() === clean.host.toLowerCase() && Number(p.port) === clean.port));
+    list.unshift(clean);
     if (list.length > 8) list = list.slice(0, 8);
     try { localStorage.setItem('deskcraft.recentPeers', JSON.stringify(list)); } catch {}
   }
+
   function removeRecentPeer(host, port) {
     const list = loadRecentPeers().filter(p => !(p.host === host && String(p.port) === String(port)));
     try { localStorage.setItem('deskcraft.recentPeers', JSON.stringify(list)); } catch {}
@@ -260,11 +340,7 @@ enum WebClientHTML {
   async function refreshLocalInfo() {
     try {
       const resp = await fetch('/api/local-info', { cache: 'no-store' });
-      if (resp.ok) {
-        localInfo = await resp.json();
-      } else {
-        localInfo = null;
-      }
+      localInfo = resp.ok ? await resp.json() : null;
     } catch {
       localInfo = null;
     }
@@ -274,17 +350,16 @@ enum WebClientHTML {
   function renderHub() {
     const container = $('hubContainer');
     if (!localInfo) {
-      // Remote visitor mode: clean single-card PIN login for this host
       container.style.width = '360px';
       container.innerHTML = `
         <div class="hubBody">
           <div class="brand" style="margin-bottom:8px"><span class="dot"></span>DeskCraft</div>
-          <div class="sub">输入主机上显示的 6 位访问码，开始超低延迟远程控制与双向剪贴板同步。</div>
+          <div class="sub">输入主机上显示的 6 位访问码，开始低延迟远程控制与双向剪贴板同步。</div>
           <div class="row">
             <label for="remotePinInput">6 位访问码 (PIN)</label>
             <input id="remotePinInput" type="text" inputmode="numeric" maxlength="12" placeholder="例如 482910" autocomplete="off" />
           </div>
-          <button id="remoteConnectBtn" class="btn primary full">立即连接</button>
+          <button id="remoteConnectBtn" class="btn primary lg full">立即连接</button>
           <div id="connectErr" class="err">${escHtml(lastConnectError)}</div>
         </div>
       `;
@@ -298,9 +373,7 @@ enum WebClientHTML {
       return;
     }
 
-    // Localhost Two-Way Hub (Windows / Ubuntu / macOS)
-    container.style.width = '820px';
-    // Build ONE unified Smart Connect Token (auto-routes LAN first, then Tailscale fallback!)
+    container.style.width = '520px';
     const allIps = [
       ...(localInfo.lanAddresses || []).map(a => a.ip),
       ...(localInfo.tailscaleAddresses || []).map(a => a.ip)
@@ -319,143 +392,166 @@ enum WebClientHTML {
           <div class="peerItem">
             <div>
               <div style="font-size:12.5px;font-weight:600">${escHtml(p.host)}:${Number(p.port)}</div>
-              <div class="epLabel">PIN: ${escHtml(p.pin)}</div>
             </div>
             <div style="display:flex;gap:6px">
               <button class="btn primary sm" data-reconn-host="${escHtml(p.host)}" data-reconn-port="${Number(p.port)}" data-reconn-pin="${escHtml(p.pin)}">连接</button>
               <button class="btn sm" data-del-host="${escHtml(p.host)}" data-del-port="${Number(p.port)}">删</button>
             </div>
           </div>`).join('')
-      : `<div class="sub">连接过的 Mac / Ubuntu / Windows 主机会自动保存在这里，下次一键直连。</div>`;
+      : `<div class="sub" style="margin-bottom:0">连接过的设备会保存在这里，下次点一下就能连。</div>`;
+
+    const isEco = cfg.resolution === '540p' && cfg.fps <= 20 && cfg.maxBitrateMbps <= 2.0;
+    const isBal = cfg.resolution === '720p' && cfg.fps === 30 && Math.abs(cfg.maxBitrateMbps - 3.0) < 0.6;
+    const isPro = cfg.resolution === '1080p' && cfg.fps === 60 && cfg.maxBitrateMbps >= 6.0;
 
     container.innerHTML = `
       <div class="hubHeader">
         <div class="brand">
           <span class="dot"></span>DeskCraft
-          <span class="verBadge">v${escHtml(localInfo.version)} · ${escHtml(localInfo.hostName)}</span>
+          <span class="verBadge">v${escHtml(localInfo.version)}</span>
         </div>
         <div class="segBar">
-          <button id="tabHost" class="segBtn ${activeHubTab==='host'?'active':''}">本机被控 (主机)</button>
-          <button id="tabClient" class="segBtn ${activeHubTab==='client'?'active':''}">控制远程 (去控其他电脑)</button>
+          <button id="tabHost" class="segBtn ${activeHubTab==='host'?'active':''}">让别人连我</button>
+          <button id="tabClient" class="segBtn ${activeHubTab==='client'?'active':''}">我要连别人</button>
         </div>
+        <button id="btnToggleAdv" class="btn sm ${showAdvancedSettings ? 'active' : ''}">⚙️ 高级设置</button>
       </div>
       <div class="hubBody">
         ${activeHubTab === 'host' ? `
-          <div class="grid2">
-            <div class="card">
-              <div class="cardTitle">
-                <span>本机被控状态 · 在线 (${localInfo.activeClients} 台已连)</span>
-                <button id="btnRefreshPin" class="btn sm">刷新 PIN</button>
-              </div>
-              <div class="epLabel">本机 6 位访问码（已自动打包进下方一键口令）</div>
+          <div class="card" style="text-align:center">
+            <div class="epLabel" style="margin-bottom:2px">${localInfo.activeClients > 0 ? `已连接 ${localInfo.activeClients} 台设备` : '本机 6 位访问码'}</div>
+            <div class="pinWrap">
               <div class="pinDisplay" id="localPinVal">${escHtml(localInfo.pin)}</div>
-              <div class="epItem" style="margin-bottom:10px">
-                <div style="min-width:0;flex:1">
-                  <div class="epLabel">一键连接口令（自动检测局域网 / 跨网最优线路）</div>
-                  <div class="epVal">${escHtml(smartToken)}</div>
-                </div>
-              </div>
-              <div class="btnRow" style="margin-bottom:10px">
-                <button id="btnCopySmartToken" class="btn primary" style="flex:1">一键复制连接口令</button>
-                <button id="btnCopyPin" class="btn">仅复制 PIN</button>
-              </div>
-              <div class="epLabel">已自动收录可用线路：${escHtml(routeSummary)}</div>
-              ${localInfo.hasTunProxy ? `
-                <div class="epItem" style="margin-top:10px;border-color:rgba(245,158,11,0.4);flex-direction:column;align-items:stretch;gap:8px">
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                    <div>
-                      <div class="epLabel" style="color:#fbbf24">检测到 Clash / TUN 代理网卡${localInfo.detectedProxy && localInfo.detectedProxy !== 'unknown_or_none' ? ` (${escHtml(localInfo.detectedProxy)})` : ''}</div>
-                      <div class="epLabel">建议放行 100.64.0.0/10 与局域网避免绕远</div>
-                    </div>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap">
-                      <button id="btnAutoFixClash" class="btn primary sm">一键自动配置 Clash 直连</button>
-                      <button id="btnCopyClashRule" class="btn sm">复制规则</button>
-                    </div>
-                  </div>
-                  <div id="clashFixResult" class="epLabel" style="color:#22c7d8;line-height:1.45">${localInfo.clashConfigured ? '✅ 检测到 Clash Verge Merge.yaml 已包含直连分流规则' : ''}</div>
-                </div>` : ''}
+              <button id="btnRefreshPin" class="btn sm" title="刷新访问码">↻</button>
             </div>
-            <div class="card">
-              <div class="cardTitle">画质与省流控制（H.264 帧间压缩 + 静止零流量）</div>
-              <div class="btnRow" style="margin-top:0;margin-bottom:12px">
-                <button class="btn sm" style="flex:1" id="preEco">极速省流 1.5M</button>
-                <button class="btn sm" style="flex:1" id="preBal">办公均衡 3M</button>
-                <button class="btn sm" style="flex:1" id="prePro">高清丝滑 8M</button>
-              </div>
-              <div class="row">
-                <div class="rowHeader"><span>清晰度上限</span><strong>${escHtml(cfg.resolution)}</strong></div>
-                <select id="hRes">
-                  <option value="original" ${cfg.resolution==='original'?'selected':''}>原画 (100%)</option>
-                  <option value="1080p" ${cfg.resolution==='1080p'?'selected':''}>超清 1080p</option>
-                  <option value="720p" ${cfg.resolution==='720p'?'selected':''}>高清 720p</option>
-                  <option value="540p" ${cfg.resolution==='540p'?'selected':''}>省流 540p</option>
-                </select>
-              </div>
-              <div class="row">
-                <div class="rowHeader"><span>目标帧率</span><strong>${cfg.fps} FPS</strong></div>
-                <select id="hFps">
-                  <option value="60" ${cfg.fps===60?'selected':''}>60 FPS（丝滑）</option>
-                  <option value="30" ${cfg.fps===30?'selected':''}>30 FPS（均衡）</option>
-                  <option value="15" ${cfg.fps===15?'selected':''}>15 FPS（省流）</option>
-                </select>
-              </div>
-              <div class="row">
-                <div class="rowHeader"><span>带宽上限</span><strong id="hBitVal">${Number(cfg.maxBitrateMbps).toFixed(1)} Mbps</strong></div>
-                <input id="hBit" type="range" min="1" max="30" step="0.5" value="${Number(cfg.maxBitrateMbps)}" />
-              </div>
-              <div class="row" style="display:flex;align-items:center;gap:8px;margin-top:8px">
-                <input id="hClip" type="checkbox" style="width:auto" ${cfg.clipboardSync?'checked':''} />
-                <label for="hClip" style="margin:0;color:#fff;font-size:12px">开启双向剪贴板自动同步</label>
-              </div>
-              <button id="btnSaveHostCfg" class="btn primary full">应用主机参数</button>
+            <div>
+              <span class="routePill">
+                <span class="routeDot"></span>
+                <span>${allIps.length ? '已就绪 · 自动优选局域网与异地线路' : '仅本机回环 · 请检查网络连接'}</span>
+              </span>
             </div>
+            <button id="btnCopySmartToken" class="btn primary lg full" style="margin-top:2px">复制连接口令</button>
           </div>
         ` : `
-          <div class="grid2">
-            <div class="card">
-              <div class="cardTitle">直连远程电脑（粘贴一键口令即可秒连）</div>
-              <div class="sub">直接把另一台电脑复制的「一键口令」（如 http://100.92.219.14:17900/?pin=482910）粘贴进下方输入框，自动识别 IP、端口和 PIN！</div>
-              <div class="row">
-                <label for="targetHostInput">一键连接口令 / 目标主机 IP</label>
-                <input id="targetHostInput" type="text" placeholder="粘贴 http://IP:17900/?pin=xxxxxx 或直接填 IP" value="${escHtml(recent[0]?.host || '')}" />
-              </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-                <div class="row">
-                  <label for="targetPortInput">端口</label>
-                  <input id="targetPortInput" type="number" value="${Number(recent[0]?.port || 17900)}" />
+          <div class="card">
+            <div class="cardTitle">连接对方电脑</div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input id="targetHostInput" type="text" placeholder="粘贴对方发来的连接口令" style="flex:1" />
+              <button id="btnPasteConnect" class="btn primary lg">粘贴并连接</button>
+            </div>
+            <div style="margin-top:10px">
+              <button id="btnToggleManual" class="collapseBtn">${showManualClient ? '▾' : '▸'} 手动输入地址</button>
+            </div>
+            ${showManualClient ? `
+              <div style="display:grid;grid-template-columns:1.4fr 0.7fr 1fr auto;gap:8px;margin-top:10px;align-items:end">
+                <div>
+                  <label for="manualHostInput">主机 IP</label>
+                  <input id="manualHostInput" type="text" placeholder="192.168.1.100" value="${escHtml(recent[0]?.host || '')}" />
                 </div>
-                <div class="row">
-                  <label for="targetPinInput">6 位访问码 (PIN)</label>
+                <div>
+                  <label for="targetPortInput">端口</label>
+                  <input id="targetPortInput" type="text" value="${Number(recent[0]?.port || 17900)}" />
+                </div>
+                <div>
+                  <label for="targetPinInput">6 位访问码</label>
                   <input id="targetPinInput" type="text" inputmode="numeric" maxlength="12" placeholder="482910" value="${escHtml(recent[0]?.pin || '')}" />
                 </div>
+                <button id="btnConnectManual" class="btn primary">连接</button>
               </div>
-              <button id="btnConnectRemote" class="btn primary full">立即直连控制</button>
-              <div id="connectErr" class="err">${escHtml(lastConnectError)}</div>
-            </div>
-            <div class="card">
-              <div class="cardTitle">最近连接的远程设备</div>
-              ${recentHtml}
-            </div>
+            ` : ''}
+            <div id="connectErr" class="err">${escHtml(lastConnectError)}</div>
+          </div>
+          <div class="card">
+            <div class="cardTitle">最近连接</div>
+            ${recentHtml}
           </div>
         `}
+
+        ${showAdvancedSettings ? `
+          <div class="card" style="margin-top:14px">
+            <div class="cardTitle">⚙️ 画质与省流（开箱默认：办公均衡）</div>
+            <div class="presetGrid">
+              <button class="presetCard ${isEco ? 'active' : ''}" id="preEco">
+                <div class="presetTitle">流畅优先</div>
+                <div class="presetSub">540p · 20fps · 1.5M</div>
+              </button>
+              <button class="presetCard ${isBal ? 'active' : ''}" id="preBal">
+                <div class="presetTitle">办公均衡（推荐）</div>
+                <div class="presetSub">720p · 30fps · 3M</div>
+              </button>
+              <button class="presetCard ${isPro ? 'active' : ''}" id="prePro">
+                <div class="presetTitle">清晰优先</div>
+                <div class="presetSub">1080p · 60fps · 8M</div>
+              </button>
+            </div>
+            <div style="margin-bottom:8px">
+              <button id="btnToggleFineQuality" class="collapseBtn">${showFineQuality ? '▾' : '▸'} 高级画质微调</button>
+            </div>
+            ${showFineQuality ? `
+              <div style="padding-top:4px">
+                <div class="row">
+                  <div class="rowHeader"><span>清晰度</span><strong>${escHtml(cfg.resolution)}</strong></div>
+                  <select id="hRes">
+                    <option value="original" ${cfg.resolution==='original'?'selected':''}>原画 (100%)</option>
+                    <option value="1080p" ${cfg.resolution==='1080p'?'selected':''}>超清 1080p</option>
+                    <option value="720p" ${cfg.resolution==='720p'?'selected':''}>高清 720p</option>
+                    <option value="540p" ${cfg.resolution==='540p'?'selected':''}>省流 540p</option>
+                  </select>
+                </div>
+                <div class="row">
+                  <div class="rowHeader"><span>帧率上限</span><strong>${cfg.fps} FPS</strong></div>
+                  <select id="hFps">
+                    <option value="60" ${cfg.fps===60?'selected':''}>60 FPS（丝滑）</option>
+                    <option value="30" ${cfg.fps===30?'selected':''}>30 FPS（均衡）</option>
+                    <option value="15" ${cfg.fps===15?'selected':''}>15 FPS（省流）</option>
+                  </select>
+                </div>
+                <div class="row">
+                  <div class="rowHeader"><span>带宽上限</span><strong id="hBitVal">${Number(cfg.maxBitrateMbps).toFixed(1)} Mbps</strong></div>
+                  <input id="hBit" type="range" min="1" max="30" step="0.5" value="${Number(cfg.maxBitrateMbps)}" />
+                </div>
+                <button id="btnSaveHostCfg" class="btn primary full" style="margin-bottom:10px">应用画质参数</button>
+              </div>
+            ` : ''}
+            <div style="display:flex;align-items:center;gap:8px;padding-top:6px;border-top:1px solid var(--border)">
+              <input id="hClip" type="checkbox" style="width:auto" ${cfg.clipboardSync?'checked':''} />
+              <label for="hClip" style="margin:0;color:#fff;font-size:12px">两台电脑互通复制粘贴（剪贴板同步）</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="cardTitle">网络与代理（连不上？点此诊断）</div>
+            <div class="sub" style="margin-bottom:10px">
+              ${localInfo.hasTunProxy
+                ? `检测到代理 / TUN 网卡${localInfo.detectedProxy && localInfo.detectedProxy !== 'unknown_or_none' ? ` (${escHtml(localInfo.detectedProxy)})` : ''}，建议放行局域网与 100.64.0.0/10`
+                : '若开启了代理软件导致连不上，可一键写入 Clash 直连规则'}
+            </div>
+            <div class="btnRow" style="margin-top:0">
+              <button id="btnAutoFixClash" class="btn primary sm">一键配置 Clash 直连</button>
+              <button id="btnCopyClashRule" class="btn sm">复制通用直连规则</button>
+            </div>
+            <div id="clashFixResult" class="epLabel" style="color:#22c7d8;line-height:1.45;margin-top:8px">${localInfo.clashConfigured ? '✅ 检测到 Clash Verge Merge.yaml 已包含直连分流规则' : ''}</div>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <button id="btnToggleGeekAddr" class="collapseBtn">${showGeekAddress ? '▾' : '▸'} 查看本机完整连接地址（给极客看）</button>
+              ${showGeekAddress ? `
+                <div style="margin-top:8px;background:var(--input);border:1px solid var(--border);border-radius:9px;padding:10px">
+                  <div class="epLabel" style="margin-bottom:4px">可用线路：${escHtml(routeSummary)}</div>
+                  <div class="epVal">${escHtml(smartToken)}</div>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        ` : ''}
       </div>
     `;
 
     $('tabHost').onclick = () => { activeHubTab = 'host'; lastConnectError = ''; renderHub(); };
     $('tabClient').onclick = () => { activeHubTab = 'client'; lastConnectError = ''; renderHub(); };
-
-    container.querySelectorAll('[data-copy]').forEach(btn => {
-      btn.onclick = () => {
-        copyTextRobust(btn.getAttribute('data-copy')).then(() => showToast('📋 已复制地址'));
-      };
-    });
+    $('btnToggleAdv').onclick = () => { showAdvancedSettings = !showAdvancedSettings; renderHub(); };
 
     if (activeHubTab === 'host') {
       $('btnCopySmartToken').onclick = () => {
-        copyTextRobust(smartToken).then(() => showToast('✅ 已复制一键连接口令，到另一台电脑直接粘贴即可！'));
-      };
-      $('btnCopyPin').onclick = () => {
-        copyTextRobust(localInfo.pin).then(() => showToast('📋 已复制 6 位访问码'));
+        copyTextRobust(smartToken).then(() => showToast('已复制，发给对方粘贴即可'));
       };
       $('btnRefreshPin').onclick = async () => {
         const r = await fetch('/api/local-pin/refresh', { method: 'POST' });
@@ -466,124 +562,59 @@ enum WebClientHTML {
           showToast('🔑 已刷新 6 位访问码');
         }
       };
-      const clashSnippet = `# Clash Verge / Mihomo 直连分流规则（避免 DeskCraft 走代理绕远）
-- PROCESS-NAME,DeskCraft,DIRECT
-- PROCESS-NAME,deskcraft-agent.exe,DIRECT
-- PROCESS-NAME,DropCraft,DIRECT
-- PROCESS-NAME,dropcraft-agent.exe,DIRECT
-- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-# TUN 模式 tun.route-exclude-address 建议加入：100.64.0.0/10、192.168.0.0/16、10.0.0.0/8`;
-      if ($('btnAutoFixClash')) {
-        $('btnAutoFixClash').onclick = async () => {
-          const btn = $('btnAutoFixClash');
-          const resEl = $('clashFixResult');
-          btn.disabled = true;
-          btn.textContent = '配置中…';
-          try {
-            const r = await fetch('/api/local-fix-clash', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: '{}'
-            });
-            const data = await r.json();
-            if (resEl) {
-              resEl.style.color = data.ok ? '#22c7d8' : '#ff6b6b';
-              resEl.textContent = data.message || (data.ok ? '✅ 配置完成' : '❌ 配置失败');
-            }
-            if (data.ok) {
-              localInfo.clashConfigured = true;
-              showToast(data.status === 'not_installed' ? '⚠️ 未检测到 Clash Verge，可点「复制规则」手动粘贴' : '✅ 已自动配置 Clash 直连规则');
-            } else {
-              showToast('❌ Clash 自动配置失败');
-            }
-          } catch (e) {
-            if (resEl) {
-              resEl.style.color = '#ff6b6b';
-              resEl.textContent = '请求失败，请点右侧「复制规则」手动粘贴';
-            }
-          } finally {
-            btn.disabled = false;
-            btn.textContent = '一键自动配置 Clash 直连';
-          }
-        };
-      }
-      if ($('btnCopyClashRule')) {
-        $('btnCopyClashRule').onclick = () => copyTextRobust(clashSnippet).then(() => showToast('✅ 已复制 Clash Verge 直连规则'));
-      }
-      async function applyHostPreset(res, fps, mbps, name) {
-        const nextCfg = { ...cfg, resolution: res, fps, maxBitrateMbps: mbps, codec: 'h264', clipboardSync: $('hClip').checked };
-        const r = await fetch('/api/local-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextCfg) });
-        if (r.ok) { localInfo.config = await r.json(); renderHub(); showToast(`⚡ 已切换「${name}」`); }
-      }
-      $('preEco').onclick = () => applyHostPreset('540p', 20, 1.5, '极速省流');
-      $('preBal').onclick = () => applyHostPreset('720p', 30, 3.0, '办公均衡');
-      $('prePro').onclick = () => applyHostPreset('1080p', 60, 8.0, '高清丝滑');
-      $('hBit').oninput = e => { $('hBitVal').textContent = `${parseFloat(e.target.value).toFixed(1)} Mbps`; };
-      $('btnSaveHostCfg').onclick = async () => {
-        const nextCfg = {
-          ...cfg,
-          resolution: $('hRes').value,
-          fps: parseInt($('hFps').value, 10),
-          maxBitrateMbps: parseFloat($('hBit').value),
-          clipboardSync: $('hClip').checked
-        };
-        const r = await fetch('/api/local-config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(nextCfg)
-        });
-        if (r.ok) {
-          localInfo.config = await r.json();
-          showToast('✅ 本机主机参数已热更新');
-        }
-      };
     } else {
-      function parseSmartInput(raw) {
-        const t = (raw || '').trim();
-        if (!t) return null;
-        const parts = t.split(/\s+/);
-        let pin = (parts.length >= 2 && /^\d+$/.test(parts[1])) ? parts[1] : null;
-        let alts = [];
-        const cand = parts[0].includes('://') ? parts[0] : ('http://' + parts[0]);
-        try {
-          const u = new URL(cand);
-          if (u.searchParams.get('pin')) pin = u.searchParams.get('pin').trim();
-          if (u.searchParams.get('alt')) {
-            alts = u.searchParams.get('alt').split(',').map(s => s.trim()).filter(Boolean);
-          }
-          return { host: u.hostname, altHosts: alts, port: u.port ? parseInt(u.port, 10) : null, pin };
-        } catch {
-          return { host: parts[0].replace(/^(https?|wss?|deskcraft):\/\//i, '').replace(/\/+$/, ''), altHosts: [], port: null, pin };
+      $('btnToggleManual').onclick = () => { showManualClient = !showManualClient; renderHub(); };
+      $('btnPasteConnect').onclick = async () => {
+        let raw = $('targetHostInput').value.trim();
+        if (!raw && navigator.clipboard && window.isSecureContext) {
+          try {
+            raw = (await navigator.clipboard.readText()).trim();
+            if (raw) $('targetHostInput').value = raw;
+          } catch {}
         }
-      }
-      let parsedAltHosts = [];
-      $('targetHostInput').addEventListener('input', () => {
-        const v = $('targetHostInput').value;
-        if (v.includes('://') || v.includes('?pin=') || v.includes(' ')) {
-          const p = parseSmartInput(v);
-          if (p && p.host) {
-            $('targetHostInput').value = p.host;
-            parsedAltHosts = p.altHosts || [];
-            if (p.port) $('targetPortInput').value = String(p.port);
-            if (p.pin) $('targetPinInput').value = p.pin;
-          }
+        if (!raw) {
+          showToast('请先粘贴对方发来的连接口令');
+          $('targetHostInput').focus();
+          return;
         }
-      });
-      $('btnConnectRemote').onclick = () => {
-        const raw = $('targetHostInput').value.trim();
         const parsed = parseSmartInput(raw);
-        const h = (parsed && parsed.host) ? parsed.host : raw;
-        const alts = (parsed && parsed.altHosts && parsed.altHosts.length) ? parsed.altHosts : parsedAltHosts;
-        const p = (parsed && parsed.port) ? parsed.port : (parseInt($('targetPortInput').value, 10) || 17900);
-        const pin = ($('targetPinInput').value.trim()) || (parsed && parsed.pin) || '';
-        connectToTargetAuto([h, ...alts], p, pin);
+        if (!parsed || !parsed.host) {
+          lastConnectError = '无法识别连接口令，请检查格式或展开「手动输入地址」';
+          renderHub();
+          return;
+        }
+        const port = parsed.port || 17900;
+        if (!parsed.pin) {
+          showManualClient = true;
+          lastConnectError = '已识别地址，请补充 6 位访问码';
+          renderHub();
+          if ($('manualHostInput')) $('manualHostInput').value = parsed.host;
+          if ($('targetPortInput')) $('targetPortInput').value = String(port);
+          return;
+        }
+        connectToTargetAuto([parsed.host, ...(parsed.altHosts || [])], port, parsed.pin);
       };
-      $('targetPinInput').addEventListener('keydown', e => {
-        if (e.key === 'Enter') $('btnConnectRemote').click();
+      $('targetHostInput').addEventListener('keydown', e => {
+        if (e.key === 'Enter') $('btnPasteConnect').click();
       });
+      if ($('btnConnectManual')) {
+        $('btnConnectManual').onclick = () => {
+          const h = $('manualHostInput').value.trim();
+          const p = parseInt($('targetPortInput').value, 10) || 17900;
+          const pin = $('targetPinInput').value.trim();
+          const parsed = parseSmartInput(h);
+          if (parsed && parsed.host) {
+            connectToTargetAuto([parsed.host, ...(parsed.altHosts || [])], parsed.port || p, pin || parsed.pin || '');
+          } else {
+            connectToTargetAuto([h], p, pin);
+          }
+        };
+      }
+      if ($('targetPinInput')) {
+        $('targetPinInput').addEventListener('keydown', e => {
+          if (e.key === 'Enter' && $('btnConnectManual')) $('btnConnectManual').click();
+        });
+      }
       container.querySelectorAll('[data-reconn-host]').forEach(btn => {
         btn.onclick = () => {
           connectToTarget(
@@ -596,6 +627,94 @@ enum WebClientHTML {
       container.querySelectorAll('[data-del-host]').forEach(btn => {
         btn.onclick = () => removeRecentPeer(btn.getAttribute('data-del-host'), btn.getAttribute('data-del-port'));
       });
+    }
+
+    if (showAdvancedSettings) {
+      async function applyHostPreset(res, fps, mbps, name) {
+        const nextCfg = { ...cfg, resolution: res, fps, maxBitrateMbps: mbps, codec: 'h264', clipboardSync: $('hClip').checked };
+        const r = await fetch('/api/local-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextCfg) });
+        if (r.ok) { localInfo.config = await r.json(); renderHub(); showToast(`⚡ 已切换「${name}」`); }
+      }
+      $('preEco').onclick = () => applyHostPreset('540p', 20, 1.5, '流畅优先');
+      $('preBal').onclick = () => applyHostPreset('720p', 30, 3.0, '办公均衡');
+      $('prePro').onclick = () => applyHostPreset('1080p', 60, 8.0, '清晰优先');
+      $('btnToggleFineQuality').onclick = () => { showFineQuality = !showFineQuality; renderHub(); };
+      $('btnToggleGeekAddr').onclick = () => { showGeekAddress = !showGeekAddress; renderHub(); };
+
+      $('hClip').onchange = async () => {
+        const nextCfg = { ...cfg, clipboardSync: $('hClip').checked };
+        const r = await fetch('/api/local-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextCfg) });
+        if (r.ok) {
+          localInfo.config = await r.json();
+          showToast($('hClip').checked ? '已开启剪贴板互通' : '已关闭剪贴板互通');
+        }
+      };
+
+      if (showFineQuality) {
+        $('hBit').oninput = e => { $('hBitVal').textContent = `${parseFloat(e.target.value).toFixed(1)} Mbps`; };
+        $('btnSaveHostCfg').onclick = async () => {
+          const nextCfg = {
+            ...cfg,
+            resolution: $('hRes').value,
+            fps: parseInt($('hFps').value, 10),
+            maxBitrateMbps: parseFloat($('hBit').value),
+            clipboardSync: $('hClip').checked
+          };
+          const r = await fetch('/api/local-config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(nextCfg)
+          });
+          if (r.ok) {
+            localInfo.config = await r.json();
+            showToast('✅ 画质参数已热更新');
+          }
+        };
+      }
+
+      const clashSnippet = `# Clash Verge / Mihomo 直连分流规则（避免 DeskCraft 走代理绕远）
+- PROCESS-NAME,DeskCraft,DIRECT
+- PROCESS-NAME,deskcraft-agent.exe,DIRECT
+- PROCESS-NAME,DropCraft,DIRECT
+- PROCESS-NAME,dropcraft-agent.exe,DIRECT
+- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+# TUN 模式 tun.route-exclude-address 建议加入：100.64.0.0/10、192.168.0.0/16、10.0.0.0/8`;
+      $('btnAutoFixClash').onclick = async () => {
+        const btn = $('btnAutoFixClash');
+        const resEl = $('clashFixResult');
+        btn.disabled = true;
+        btn.textContent = '配置中…';
+        try {
+          const r = await fetch('/api/local-fix-clash', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+          const data = await r.json();
+          if (resEl) {
+            resEl.style.color = data.ok ? '#22c7d8' : '#ff6b6b';
+            resEl.textContent = data.message || (data.ok ? '✅ 配置完成' : '❌ 配置失败');
+          }
+          if (data.ok) {
+            localInfo.clashConfigured = true;
+            showToast(data.status === 'not_installed' ? '⚠️ 未检测到 Clash Verge，可点「复制通用直连规则」' : '✅ 已自动配置 Clash 直连规则');
+          } else {
+            showToast('❌ Clash 自动配置失败');
+          }
+        } catch (e) {
+          if (resEl) {
+            resEl.style.color = '#ff6b6b';
+            resEl.textContent = '请求失败，请点右侧「复制通用直连规则」';
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '一键配置 Clash 直连';
+        }
+      };
+      $('btnCopyClashRule').onclick = () => copyTextRobust(clashSnippet).then(() => showToast('✅ 已复制通用直连规则'));
     }
   }
 
@@ -1001,7 +1120,6 @@ enum WebClientHTML {
   $('btnDisconnect').onclick = () => ws?.close();
 
   refreshLocalInfo().then(() => {
-    // Auto-connect immediately when opened via 1-click link http://IP:17900/?pin=xxxxxx
     const urlPin = new URLSearchParams(location.search).get('pin');
     if (urlPin && !localInfo) {
       try { history.replaceState(null, '', location.pathname); } catch {}

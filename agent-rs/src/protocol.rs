@@ -24,9 +24,9 @@ pub struct StreamQualityConfig {
     pub display_index: usize,
 }
 
-fn default_resolution() -> String { "1080p".to_string() }
+fn default_resolution() -> String { "720p".to_string() }
 fn default_fps() -> u32 { 30 }
-fn default_bitrate() -> f64 { 8.0 }
+fn default_bitrate() -> f64 { 3.0 }
 fn default_codec() -> String { "h264".to_string() }
 fn default_jpeg_quality() -> f64 { 0.72 }
 fn default_true() -> bool { true }

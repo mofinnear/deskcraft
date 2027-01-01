@@ -1,6 +1,6 @@
 import Foundation
 
-let DESKCRAFT_VERSION = "1.2.1"
+let DESKCRAFT_VERSION = "1.3.0"
 let DESKCRAFT_DEFAULT_PORT: UInt16 = 17900
 let DESKCRAFT_FRAME_MAGIC: UInt8 = 0xDC
 
@@ -59,9 +59,9 @@ enum VideoCodecMode: String, CaseIterable, Identifiable, Codable {
 }
 
 struct StreamQualityConfig: Codable, Equatable {
-    var resolution: ResolutionPreset = .p1080
-    var fps: Int = 60                  // 15, 30, 60
-    var maxBitrateMbps: Double = 8.0   // 1.0 .. 30.0 Mbps
+    var resolution: ResolutionPreset = .p720
+    var fps: Int = 30                  // 15, 30, 60
+    var maxBitrateMbps: Double = 3.0   // 1.0 .. 30.0 Mbps
     var codec: VideoCodecMode = .h264
     var jpegQuality: Double = 0.72     // 0.3 .. 0.95 (used in JPEG fallback)
     var clipboardSync: Bool = true

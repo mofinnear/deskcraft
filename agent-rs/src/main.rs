@@ -63,7 +63,7 @@ struct Args {
     pin: Option<String>,
 
     /// Default resolution: original, 1080p, 720p, 540p
-    #[arg(long, default_value = "1080p")]
+    #[arg(long, default_value = "720p")]
     resolution: String,
 
     /// Default target FPS: 15, 30, 60
@@ -71,7 +71,7 @@ struct Args {
     fps: u32,
 
     /// Default max bandwidth in Mbps (1.0 - 30.0)
-    #[arg(long, default_value_t = 8.0)]
+    #[arg(long, default_value_t = 3.0)]
     max_mbps: f64,
 
     /// Automatically open http://127.0.0.1:<port>/ in default browser when ready (default: true)

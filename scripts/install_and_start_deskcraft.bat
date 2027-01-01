@@ -16,7 +16,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo [1/3] Installed DeskCraft v1.2.1 to %INSTALL_DIR%\deskcraft-agent.exe
+echo [1/3] Installed DeskCraft v1.3.0 to %INSTALL_DIR%\deskcraft-agent.exe
 
 net session >nul 2>&1
 if errorlevel 1 (
@@ -33,6 +33,6 @@ powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $sc=$ws
 echo [3/3] Created Desktop shortcut (with --port 17900): DeskCraft Host.lnk
 "%INSTALL_DIR%\deskcraft-agent.exe" --fix-clash >nul 2>&1
 echo.
-echo Starting DeskCraft Host Agent v1.2.1...
+echo Starting DeskCraft Host Agent v1.3.0...
 "%INSTALL_DIR%\deskcraft-agent.exe" --port 17900
 pause
