@@ -1,0 +1,6 @@
+.build/
+dist/
+agent-rs/target/
+.DS_Store
+._*
+*.dmg

@@ -1,0 +1,579 @@
+import CoreGraphics
+import CryptoKit
+import Foundation
+import Network
+
+// MARK: - Network Interface Helper (LAN IP + Tailscale 100.64.0.0/10 Detection)
+
+struct LocalNetworkAddresses {
+    var lanIP: String?
+    var tailscaleIP: String?
+
+    static func detect() -> LocalNetworkAddresses {
+        var lan: String?
+        var ts: String?
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return LocalNetworkAddresses() }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            if let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: cur.pointee.ifa_name)
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    if ip.hasPrefix("100.") {
+                        let parts = ip.split(separator: ".").compactMap { Int($0) }
+                        if parts.count == 4 && parts[1] >= 64 && parts[1] <= 127 {
+                            ts = ip
+                        }
+                    } else if (name.hasPrefix("en") || name.hasPrefix("bridge")) && !ip.hasPrefix("169.254.") && !ip.hasPrefix("127.") {
+                        if lan == nil || name == "en0" {
+                            lan = ip
+                        }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return LocalNetworkAddresses(lanIP: lan, tailscaleIP: ts)
+    }
+}
+
+// MARK: - RFC 6455 WebSocket Framing Helper
+
+enum WebSocketCodec {
+    static let magicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    static func acceptKey(for clientKey: String) -> String {
+        let combined = (clientKey.trimmingCharacters(in: .whitespacesAndNewlines) + magicGUID).data(using: .utf8)!
+        let digest = Insecure.SHA1.hash(data: combined)
+        return Data(digest).base64EncodedString()
+    }
+
+    static func encodeFrame(opcode: UInt8, payload: Data) -> Data {
+        var out = Data(capacity: 10 + payload.count)
+        out.append(0x80 | (opcode & 0x0F))
+        let len = payload.count
+        if len < 126 {
+            out.append(UInt8(len))
+        } else if len <= 65535 {
+            out.append(126)
+            var l16 = UInt16(len).bigEndian
+            out.append(Data(bytes: &l16, count: 2))
+        } else {
+            out.append(127)
+            var l64 = UInt64(len).bigEndian
+            out.append(Data(bytes: &l64, count: 8))
+        }
+        out.append(payload)
+        return out
+    }
+
+    struct DecodedFrame {
+        var opcode: UInt8
+        var payload: Data
+    }
+
+    /// Parses one complete WebSocket frame from buffer if available, consuming bytes from buffer.
+    static func popFrame(from buffer: inout Data) -> DecodedFrame? {
+        guard buffer.count >= 2 else { return nil }
+        let b0 = buffer[buffer.startIndex]
+        let b1 = buffer[buffer.startIndex + 1]
+        let opcode = b0 & 0x0F
+        let masked = (b1 & 0x80) != 0
+        var payloadLen = UInt64(b1 & 0x7F)
+        var offset = 2
+
+        if payloadLen == 126 {
+            guard buffer.count >= offset + 2 else { return nil }
+            payloadLen = UInt64(buffer.subdata(in: (buffer.startIndex + offset)..<(buffer.startIndex + offset + 2))
+                .withUnsafeBytes { $0.load(as: UInt16.self).bigEndian })
+            offset += 2
+        } else if payloadLen == 127 {
+            guard buffer.count >= offset + 8 else { return nil }
+            payloadLen = buffer.subdata(in: (buffer.startIndex + offset)..<(buffer.startIndex + offset + 8))
+                .withUnsafeBytes { $0.load(as: UInt64.self).bigEndian }
+            offset += 8
+        }
+
+        let maskLen = masked ? 4 : 0
+        let totalLen = offset + maskLen + Int(payloadLen)
+        guard buffer.count >= totalLen else { return nil }
+
+        let base = buffer.startIndex
+        var payload = buffer.subdata(in: (base + offset + maskLen)..<(base + totalLen))
+        if masked {
+            let mask = [
+                buffer[base + offset],
+                buffer[base + offset + 1],
+                buffer[base + offset + 2],
+                buffer[base + offset + 3],
+            ]
+            let count = payload.count
+            payload.withUnsafeMutableBytes { raw in
+                guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                for i in 0..<count {
+                    bytes[i] ^= mask[i & 3]
+                }
+            }
+        }
+        buffer.removeFirst(totalLen)
+        return DecodedFrame(opcode: opcode, payload: payload)
+    }
+}
+
+// MARK: - Host Client Connection
+
+final class HostPeerConnection: @unchecked Sendable {
+    let id = UUID()
+    let connection: NWConnection
+    var isWebSocket = false
+    var isAuthenticated = false
+    var clientName: String = "Client"
+    private var rxBuffer = Data()
+    private var isSendingVideo = false
+    private var pendingVideoData: Data?
+    private let sendLock = NSLock()
+
+    var onControlMessage: ((HostPeerConnection, ControlEnvelope) -> Void)?
+    var onDisconnect: ((HostPeerConnection) -> Void)?
+
+    init(connection: NWConnection) {
+        self.connection = connection
+    }
+
+    func start(queue: DispatchQueue) {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .failed, .cancelled:
+                self.onDisconnect?(self)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        receiveLoop()
+    }
+
+    private func receiveLoop() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.rxBuffer.append(data)
+                if !self.isWebSocket {
+                    self.handleHTTPHandshake()
+                } else {
+                    self.handleWebSocketFrames()
+                }
+            }
+            if isComplete || error != nil {
+                self.connection.cancel()
+                self.onDisconnect?(self)
+            } else {
+                self.receiveLoop()
+            }
+        }
+    }
+
+    private func handleHTTPHandshake() {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let range = rxBuffer.range(of: separator) else { return }
+        let headerData = rxBuffer.subdata(in: rxBuffer.startIndex..<range.lowerBound)
+        rxBuffer.removeSubrange(rxBuffer.startIndex..<range.upperBound)
+
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            connection.cancel()
+            return
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        let reqLine = lines.first ?? ""
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        if headers["upgrade"]?.lowercased() == "websocket", let wsKey = headers["sec-websocket-key"] {
+            let accept = WebSocketCodec.acceptKey(for: wsKey)
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            isWebSocket = true
+            connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in })
+            handleWebSocketFrames()
+            return
+        }
+
+        // Serve built-in zero-CDN Web / PWA Control Client on GET /
+        if reqLine.hasPrefix("GET ") {
+            let body = Data(WebClientHTML.page.utf8)
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            var full = Data(resp.utf8)
+            full.append(body)
+            connection.send(content: full, completion: .contentProcessed { [weak self] _ in
+                self?.connection.cancel()
+            })
+        } else {
+            connection.cancel()
+        }
+    }
+
+    private func handleWebSocketFrames() {
+        while let frame = WebSocketCodec.popFrame(from: &rxBuffer) {
+            switch frame.opcode {
+            case 0x1: // Text JSON control message
+                if let env = try? JSONDecoder().decode(ControlEnvelope.self, from: frame.payload) {
+                    onControlMessage?(self, env)
+                }
+            case 0x8: // Close
+                connection.cancel()
+                onDisconnect?(self)
+                return
+            case 0x9: // Ping -> Pong
+                let pong = WebSocketCodec.encodeFrame(opcode: 0xA, payload: frame.payload)
+                connection.send(content: pong, completion: .contentProcessed { _ in })
+            default:
+                break
+            }
+        }
+    }
+
+    func sendControl(_ env: ControlEnvelope) {
+        guard isWebSocket, let data = try? JSONEncoder().encode(env) else { return }
+        let frame = WebSocketCodec.encodeFrame(opcode: 0x1, payload: data)
+        connection.send(content: frame, completion: .contentProcessed { _ in })
+    }
+
+    /// Backpressure-aware video frame sender: drops stale delta frames if client link is congested!
+    func sendVideoFrame(_ packetData: Data, isKeyframe: Bool) {
+        guard isWebSocket && isAuthenticated else { return }
+        sendLock.lock()
+        if isSendingVideo {
+            // Keep latest keyframe or newest frame to prevent latency buildup
+            if isKeyframe || pendingVideoData == nil {
+                pendingVideoData = packetData
+            }
+            sendLock.unlock()
+            return
+        }
+        isSendingVideo = true
+        sendLock.unlock()
+        transmitVideoLocked(packetData)
+    }
+
+    private func transmitVideoLocked(_ packetData: Data) {
+        let frame = WebSocketCodec.encodeFrame(opcode: 0x2, payload: packetData)
+        connection.send(content: frame, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.sendLock.lock()
+            if let next = self.pendingVideoData {
+                self.pendingVideoData = nil
+                self.sendLock.unlock()
+                self.transmitVideoLocked(next)
+            } else {
+                self.isSendingVideo = false
+                self.sendLock.unlock()
+            }
+        })
+    }
+
+    func close() {
+        connection.cancel()
+    }
+}
+
+// MARK: - DeskCraft Host Server (HTTP + WebSocket + Bonjour mDNS)
+
+final class DeskCraftHostServer: @unchecked Sendable {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "io.github.mofinnear.deskcraft.server", qos: .userInteractive)
+    private var peers: [UUID: HostPeerConnection] = [:]
+    private let peerLock = NSLock()
+
+    var onControlMessage: ((HostPeerConnection, ControlEnvelope) -> Void)?
+    var onPeerCountChanged: ((Int) -> Void)?
+
+    func start(port: UInt16, serviceName: String) throws {
+        stop()
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw NSError(domain: "DeskCraft", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效端口号"])
+        }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let l = try NWListener(using: params, on: nwPort)
+        l.service = NWListener.Service(name: serviceName, type: "_deskcraft._tcp")
+        l.newConnectionHandler = { [weak self] conn in
+            self?.accept(conn)
+        }
+        l.start(queue: queue)
+        self.listener = l
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        peerLock.lock()
+        let current = Array(peers.values)
+        peers.removeAll()
+        peerLock.unlock()
+        for p in current { p.close() }
+        onPeerCountChanged?(0)
+    }
+
+    private func accept(_ conn: NWConnection) {
+        let peer = HostPeerConnection(connection: conn)
+        peer.onControlMessage = { [weak self] p, env in
+            self?.onControlMessage?(p, env)
+        }
+        peer.onDisconnect = { [weak self] p in
+            guard let self else { return }
+            self.peerLock.lock()
+            self.peers.removeValue(forKey: p.id)
+            let authedCount = self.peers.values.filter(\.isAuthenticated).count
+            self.peerLock.unlock()
+            self.onPeerCountChanged?(authedCount)
+        }
+        peerLock.lock()
+        peers[peer.id] = peer
+        peerLock.unlock()
+        peer.start(queue: queue)
+    }
+
+    func notifyAuthChanged() {
+        peerLock.lock()
+        let count = peers.values.filter(\.isAuthenticated).count
+        peerLock.unlock()
+        onPeerCountChanged?(count)
+    }
+
+    func broadcastVideo(_ packet: BinaryVideoPacket) {
+        let encoded = packet.encode()
+        let isKey = (packet.type == .h264Keyframe || packet.type == .jpegFrame)
+        peerLock.lock()
+        let active = peers.values.filter(\.isAuthenticated)
+        peerLock.unlock()
+        for p in active {
+            p.sendVideoFrame(encoded, isKeyframe: isKey)
+        }
+    }
+
+    func broadcastControl(_ env: ControlEnvelope, excluding: UUID? = nil) {
+        peerLock.lock()
+        let active = peers.values.filter { $0.isAuthenticated && $0.id != excluding }
+        peerLock.unlock()
+        for p in active {
+            p.sendControl(env)
+        }
+    }
+}
+
+// MARK: - Bonjour mDNS Peer Browser (Auto-Discover LAN Hosts)
+
+final class LANPeerBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
+    private let browser = NetServiceBrowser()
+    private var resolving: [NetService] = []
+    private var foundMap: [String: DiscoveredPeer] = [:]
+    var onPeersUpdated: (([DiscoveredPeer]) -> Void)?
+
+    func start() {
+        browser.delegate = self
+        browser.searchForServices(ofType: "_deskcraft._tcp.", inDomain: "local.")
+    }
+
+    func stop() {
+        browser.stop()
+        resolving.removeAll()
+        foundMap.removeAll()
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        resolving.append(service)
+        service.delegate = self
+        service.resolve(withTimeout: 5.0)
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        foundMap.removeValue(forKey: service.name)
+        onPeersUpdated?(Array(foundMap.values).sorted { $0.name < $1.name })
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard let addresses = sender.addresses else { return }
+        for addrData in addresses {
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let ok: Bool = addrData.withUnsafeBytes { raw in
+                guard let sa = raw.bindMemory(to: sockaddr.self).baseAddress else { return false }
+                guard sa.pointee.sa_family == UInt8(AF_INET) else { return false }
+                return getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0
+            }
+            if ok {
+                let ip = String(cString: hostBuf)
+                if !ip.hasPrefix("127.") {
+                    foundMap[sender.name] = DiscoveredPeer(name: sender.name, host: ip, port: UInt16(max(1, sender.port)))
+                    onPeersUpdated?(Array(foundMap.values).sorted { $0.name < $1.name })
+                    break
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Native DeskCraft WebSocket Client
+
+@MainActor
+final class DeskCraftClientSession: ObservableObject {
+    @Published var isConnected: Bool = false
+    @Published var statusText: String = ""
+    @Published var remoteHostName: String = ""
+    @Published var currentFrame: CGImage? = nil
+    @Published var remoteDisplays: [DisplayDescriptor] = []
+    @Published var activeConfig = StreamQualityConfig()
+    @Published var liveFPS: Int = 0
+    @Published var liveRTTMs: Int = 0
+    @Published var liveMbps: Double = 0.0
+    @Published var remoteClipboardPreview: String = ""
+
+    private var wsTask: URLSessionWebSocketTask?
+    private let decoder = H264HardwareDecoder()
+    private var frameCounter = 0
+    private var byteCounter = 0
+    private var statsTimer: Timer?
+    var onRemoteClipboard: ((String) -> Void)?
+
+    func connect(host: String, port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
+        disconnect()
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "ws://\(cleanHost):\(port)/ws") else {
+            statusText = "无效地址"
+            return
+        }
+        statusText = "正在连接 \(cleanHost):\(port)…"
+        activeConfig = initialConfig
+        let task = URLSession.shared.webSocketTask(with: url)
+        wsTask = task
+        task.resume()
+
+        sendControl(ControlEnvelope(
+            type: "auth",
+            pin: pin,
+            clientName: Host.current().localizedName ?? "DeskCraft Mac",
+            config: initialConfig
+        ))
+        receiveLoop(task: task)
+        startStatsTimer()
+    }
+
+    func disconnect() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        decoder.reset()
+        isConnected = false
+        currentFrame = nil
+        liveFPS = 0
+        liveMbps = 0
+        liveRTTMs = 0
+    }
+
+    func sendControl(_ env: ControlEnvelope) {
+        guard let task = wsTask, let data = try? JSONEncoder().encode(env),
+              let text = String(data: data, encoding: .utf8) else { return }
+        task.send(.string(text)) { _ in }
+    }
+
+    func applyStreamConfig(_ config: StreamQualityConfig) {
+        activeConfig = config
+        sendControl(ControlEnvelope(type: "stream_config", config: config))
+    }
+
+    func pushClipboard(_ text: String) {
+        guard !text.isEmpty else { return }
+        sendControl(ControlEnvelope(type: "clipboard_sync", text: text))
+    }
+
+    private func startStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isConnected else { return }
+                self.liveFPS = self.frameCounter
+                self.liveMbps = Double(self.byteCounter * 8) / 1_000_000.0
+                self.frameCounter = 0
+                self.byteCounter = 0
+                self.sendControl(ControlEnvelope(type: "ping", ts: UInt64(Date().timeIntervalSince1970 * 1000)))
+            }
+        }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let text):
+                    if let data = text.data(using: .utf8),
+                       let env = try? JSONDecoder().decode(ControlEnvelope.self, from: data) {
+                        Task { @MainActor in self.handleControl(env) }
+                    }
+                case .data(let data):
+                    if let pkt = BinaryVideoPacket.decode(data) {
+                        let byteCount = data.count
+                        self.decoder.decode(packet: pkt) { cg in
+                            Task { @MainActor in
+                                self.currentFrame = cg
+                                self.frameCounter += 1
+                                self.byteCounter += byteCount
+                            }
+                        }
+                    }
+                @unknown default:
+                    break
+                }
+                Task { @MainActor in self.receiveLoop(task: task) }
+            case .failure(let err):
+                Task { @MainActor in
+                    if self.wsTask === task {
+                        self.statusText = "连接已断开：\(err.localizedDescription)"
+                        self.disconnect()
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleControl(_ env: ControlEnvelope) {
+        switch env.type {
+        case "auth_ok":
+            isConnected = true
+            remoteHostName = env.hostName ?? "远程主机"
+            if let cfg = env.config { activeConfig = cfg }
+            if let ds = env.displays { remoteDisplays = ds }
+            statusText = "已连接到 \(remoteHostName)"
+        case "auth_fail":
+            statusText = env.message ?? "访问码不正确"
+            disconnect()
+        case "pong":
+            if let ts = env.ts {
+                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+                liveRTTMs = Int(max(1, Int64(nowMs) - Int64(ts)))
+            }
+        case "clipboard_sync":
+            if let txt = env.text {
+                remoteClipboardPreview = txt
+                if activeConfig.clipboardSync {
+                    onRemoteClipboard?(txt)
+                }
+            }
+        case "stream_config":
+            if let cfg = env.config { activeConfig = cfg }
+        default:
+            break
+        }
+    }
+}

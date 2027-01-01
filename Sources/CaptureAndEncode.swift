@@ -1,0 +1,551 @@
+import AppKit
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+
+// MARK: - Bidirectional Clipboard Sync Manager (Zero Echo Loop)
+
+@MainActor
+final class ClipboardSyncManager {
+    private var timer: Timer?
+    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastSyncedText: String = ""
+    var isEnabled: Bool = true
+    var onLocalClipboardChanged: ((String) -> Void)?
+
+    func start() {
+        stop()
+        lastChangeCount = NSPasteboard.general.changeCount
+        timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.poll() }
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func poll() {
+        guard isEnabled else { return }
+        let pb = NSPasteboard.general
+        guard pb.changeCount != lastChangeCount else { return }
+        lastChangeCount = pb.changeCount
+        guard let str = pb.string(forType: .string), !str.isEmpty else { return }
+        // Echo-loop guard: skip if identical to the remote text we just wrote
+        if str == lastSyncedText { return }
+        lastSyncedText = str
+        onLocalClipboardChanged?(str)
+    }
+
+    func applyRemoteText(_ text: String) {
+        guard isEnabled else { return }
+        let pb = NSPasteboard.general
+        if pb.string(forType: .string) == text {
+            lastSyncedText = text
+            return
+        }
+        lastSyncedText = text
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lastChangeCount = pb.changeCount
+    }
+
+    func currentLocalText() -> String {
+        NSPasteboard.general.string(forType: .string) ?? ""
+    }
+}
+
+// MARK: - Hardware H.264 Encoder (VideoToolbox RealTime, Zero B-Frames)
+
+final class H264HardwareEncoder: @unchecked Sendable {
+    private var session: VTCompressionSession?
+    private var width: Int32 = 0
+    private var height: Int32 = 0
+    private var fps: Int = 60
+    private var maxBitrateBps: Int = 8_000_000
+    private var needKeyframe: Bool = true
+    private let lock = NSLock()
+    var onEncodedPacket: ((BinaryVideoPacket) -> Void)?
+
+    func configure(width: Int32, height: Int32, fps: Int, maxBitrateMbps: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let bps = max(500_000, Int(maxBitrateMbps * 1_000_000))
+        if session != nil && self.width == width && self.height == height {
+            self.fps = fps
+            self.maxBitrateBps = bps
+            applyRateProperties()
+            return
+        }
+        invalidateLocked()
+        self.width = max(2, (width / 2) * 2)
+        self.height = max(2, (height / 2) * 2)
+        self.fps = max(5, fps)
+        self.maxBitrateBps = bps
+        self.needKeyframe = true
+
+        var sess: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: self.width,
+            height: self.height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sess
+        )
+        guard status == noErr, let s = sess else { return }
+        session = s
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        applyRateProperties()
+        VTCompressionSessionPrepareToEncodeFrames(s)
+    }
+
+    private func applyRateProperties() {
+        guard let s = session else { return }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: max(30, fps * 2)))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: maxBitrateBps))
+        let bytesPerSec = max(62_500, maxBitrateBps / 8)
+        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1)]
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+    }
+
+    func forceKeyframe() {
+        lock.lock()
+        needKeyframe = true
+        lock.unlock()
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        lock.lock()
+        guard let s = session else { lock.unlock(); return }
+        let forceKey = needKeyframe
+        needKeyframe = false
+        let w = UInt32(width)
+        let h = UInt32(height)
+        let callback = onEncodedPacket
+        lock.unlock()
+
+        var frameProps: CFDictionary? = nil
+        if forceKey {
+            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        }
+        let tsMs = UInt64(max(0, CMTimeGetSeconds(pts) * 1000.0))
+
+        VTCompressionSessionEncodeFrame(
+            s,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: .invalid,
+            frameProperties: frameProps,
+            infoFlagsOut: nil
+        ) { status, _, sampleBuffer in
+            guard status == noErr, let sb = sampleBuffer, CMSampleBufferDataIsReady(sb) else { return }
+            guard let blockBuffer = CMSampleBufferGetDataBuffer(sb) else { return }
+
+            var length = 0
+            var dataPointer: UnsafeMutablePointer<Int8>?
+            guard CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPointer) == noErr,
+                  let ptr = dataPointer, length > 0 else { return }
+            let avccData = Data(bytes: ptr, count: length)
+
+            var isKey = false
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+               let first = attachments.first {
+                let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+                isKey = !notSync
+            }
+
+            if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
+                var spsPtr: UnsafePointer<UInt8>?
+                var spsSize = 0
+                var ppsPtr: UnsafePointer<UInt8>?
+                var ppsSize = 0
+                let s1 = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                let s2 = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                if s1 == noErr, s2 == noErr, let sp = spsPtr, let pp = ppsPtr {
+                    let sps = Data(bytes: sp, count: spsSize)
+                    let pps = Data(bytes: pp, count: ppsSize)
+                    let packed = BinaryVideoPacket.packH264Keyframe(sps: sps, pps: pps, avcc: avccData)
+                    callback?(BinaryVideoPacket(type: .h264Keyframe, width: w, height: h, timestampMs: tsMs, payload: packed))
+                    return
+                }
+            }
+            callback?(BinaryVideoPacket(type: .h264Delta, width: w, height: h, timestampMs: tsMs, payload: avccData))
+        }
+    }
+
+    func flushAndInvalidate() {
+        lock.lock()
+        invalidateLocked()
+        lock.unlock()
+    }
+
+    private func invalidateLocked() {
+        if let s = session {
+            VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(s)
+            session = nil
+        }
+    }
+}
+
+// MARK: - Hardware H.264 Decoder (VideoToolbox -> CGImage for Native Client)
+
+final class H264HardwareDecoder: @unchecked Sendable {
+    private var session: VTDecompressionSession?
+    private var formatDesc: CMVideoFormatDescription?
+    private var lastSPS: Data?
+    private var lastPPS: Data?
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let lock = NSLock()
+
+    func decode(packet: BinaryVideoPacket, onFrame: @escaping @Sendable (CGImage) -> Void) {
+        if packet.type == .jpegFrame {
+            if let nsImg = NSImage(data: packet.payload),
+               let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                onFrame(cg)
+            }
+            return
+        }
+
+        lock.lock()
+        var avccData = packet.payload
+        if packet.type == .h264Keyframe {
+            guard let unpacked = BinaryVideoPacket.unpackH264Keyframe(packet.payload) else {
+                lock.unlock()
+                return
+            }
+            avccData = unpacked.avcc
+            if unpacked.sps != lastSPS || unpacked.pps != lastPPS || session == nil {
+                setupSessionLocked(sps: unpacked.sps, pps: unpacked.pps)
+            }
+        }
+        guard let sess = session, let fmt = formatDesc else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        var blockBuffer: CMBlockBuffer?
+        let count = avccData.count
+        let createStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard createStatus == noErr, let bb = blockBuffer else { return }
+        avccData.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: count)
+            }
+        }
+
+        var sampleBuffer: CMSampleBuffer?
+        var sampleSize = count
+        let sbStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            formatDescription: fmt,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sbStatus == noErr, let sb = sampleBuffer else { return }
+
+        VTDecompressionSessionDecodeFrame(
+            sess,
+            sampleBuffer: sb,
+            flags: [],
+            infoFlagsOut: nil
+        ) { [ciContext] status, _, imageBuffer, _, _ in
+            guard status == noErr, let pb = imageBuffer else { return }
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = ciContext.createCGImage(ci, from: ci.extent) {
+                onFrame(cg)
+            }
+        }
+    }
+
+    private func setupSessionLocked(sps: Data, pps: Data) {
+        if let s = session {
+            VTDecompressionSessionInvalidate(s)
+            session = nil
+        }
+        var fmt: CMVideoFormatDescription?
+        let status: OSStatus = sps.withUnsafeBytes { spsBuf in
+            pps.withUnsafeBytes { ppsBuf in
+                guard let sp = spsBuf.bindMemory(to: UInt8.self).baseAddress,
+                      let pp = ppsBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                let pointers: [UnsafePointer<UInt8>] = [sp, pp]
+                let sizes: [Int] = [sps.count, pps.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &fmt
+                )
+            }
+        }
+        guard status == noErr, let f = fmt else { return }
+        formatDesc = f
+        lastSPS = sps
+        lastPPS = pps
+        let destAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        var sess: VTDecompressionSession?
+        let ds = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: f,
+            decoderSpecification: nil,
+            imageBufferAttributes: destAttrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &sess
+        )
+        if ds == noErr {
+            session = sess
+        }
+    }
+
+    func reset() {
+        lock.lock()
+        if let s = session {
+            VTDecompressionSessionInvalidate(s)
+            session = nil
+        }
+        formatDesc = nil
+        lastSPS = nil
+        lastPPS = nil
+        lock.unlock()
+    }
+}
+
+// MARK: - ScreenCaptureKit 60fps Capture Engine
+
+final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private var stream: SCStream?
+    private let encoder = H264HardwareEncoder()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let captureQueue = DispatchQueue(label: "io.github.mofinnear.deskcraft.capture", qos: .userInteractive)
+    private var currentConfig = StreamQualityConfig()
+    private var displays: [SCDisplay] = []
+    private var activeDisplayFrame: CGRect = .zero
+
+    var onPacket: ((BinaryVideoPacket) -> Void)? {
+        didSet { encoder.onEncodedPacket = onPacket }
+    }
+    var onDisplaysUpdated: (([DisplayDescriptor]) -> Void)?
+    var onError: ((String) -> Void)?
+
+    var activeBounds: CGRect { activeDisplayFrame }
+
+    func refreshDisplays() async throws -> [DisplayDescriptor] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        self.displays = content.displays
+        let list = content.displays.enumerated().map { idx, d in
+            DisplayDescriptor(index: idx, name: "显示器 \(idx + 1)", width: d.width, height: d.height)
+        }
+        onDisplaysUpdated?(list)
+        return list
+    }
+
+    func start(config: StreamQualityConfig) async throws {
+        await stop()
+        currentConfig = config
+        if displays.isEmpty {
+            _ = try await refreshDisplays()
+        }
+        guard !displays.isEmpty else {
+            throw NSError(domain: "DeskCraft", code: 1, userInfo: [NSLocalizedDescriptionKey: "未检测到可用显示器"])
+        }
+        let idx = min(max(0, config.displayIndex), displays.count - 1)
+        let display = displays[idx]
+        activeDisplayFrame = display.frame
+
+        let (tw, th) = config.resolution.targetSize(for: display.width, sourceHeight: display.height)
+        encoder.onEncodedPacket = onPacket
+        encoder.configure(width: Int32(tw), height: Int32(th), fps: config.fps, maxBitrateMbps: config.maxBitrateMbps)
+
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let scCfg = SCStreamConfiguration()
+        scCfg.width = tw
+        scCfg.height = th
+        scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, config.fps)))
+        scCfg.queueDepth = 3
+        scCfg.showsCursor = true
+        scCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+
+        let s = SCStream(filter: filter, configuration: scCfg, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        try await s.startCapture()
+        self.stream = s
+    }
+
+    func updateConfigLive(_ config: StreamQualityConfig) async {
+        let displayChanged = config.displayIndex != currentConfig.displayIndex
+        let resChanged = config.resolution != currentConfig.resolution
+        currentConfig = config
+        if displayChanged || resChanged {
+            try? await start(config: config)
+            return
+        }
+        guard let s = stream else { return }
+        let idx = min(max(0, config.displayIndex), max(0, displays.count - 1))
+        if idx < displays.count {
+            let d = displays[idx]
+            let (tw, th) = config.resolution.targetSize(for: d.width, sourceHeight: d.height)
+            encoder.configure(width: Int32(tw), height: Int32(th), fps: config.fps, maxBitrateMbps: config.maxBitrateMbps)
+            let scCfg = SCStreamConfiguration()
+            scCfg.width = tw
+            scCfg.height = th
+            scCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, config.fps)))
+            scCfg.queueDepth = 3
+            scCfg.showsCursor = true
+            scCfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            try? await s.updateConfiguration(scCfg)
+            encoder.forceKeyframe()
+        }
+    }
+
+    func forceKeyframe() {
+        encoder.forceKeyframe()
+    }
+
+    func stop() async {
+        if let s = stream {
+            try? await s.stopCapture()
+            stream = nil
+        }
+        encoder.flushAndInvalidate()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer),
+              let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if currentConfig.codec == .jpeg {
+            let ci = CIImage(cvPixelBuffer: pb)
+            let w = UInt32(CVPixelBufferGetWidth(pb))
+            let h = UInt32(CVPixelBufferGetHeight(pb))
+            let cs = CGColorSpaceCreateDeviceRGB()
+            if let jpeg = ciContext.jpegRepresentation(
+                of: ci,
+                colorSpace: cs,
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: currentConfig.jpegQuality]
+            ) {
+                let tsMs = UInt64(max(0, CMTimeGetSeconds(pts) * 1000.0))
+                onPacket?(BinaryVideoPacket(type: .jpegFrame, width: w, height: h, timestampMs: tsMs, payload: jpeg))
+            }
+        } else {
+            encoder.encode(pixelBuffer: pb, pts: pts)
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError?(error.localizedDescription)
+    }
+}
+
+// MARK: - Remote Input Injector (CGEvent Mouse / Scroll / Keyboard)
+
+enum RemoteInputInjector {
+    static var hasAccessibilityPermission: Bool {
+        AXIsProcessTrusted()
+    }
+
+    static var hasScreenRecordingPermission: Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    static func openPrivacySettings(pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    static func injectMouse(action: String, normX: Double, normY: Double, button: Int, displayBounds: CGRect) {
+        guard AXIsProcessTrusted() else { return }
+        let bounds = displayBounds.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : displayBounds
+        let px = bounds.origin.x + CGFloat(min(1, max(0, normX))) * bounds.width
+        let py = bounds.origin.y + CGFloat(min(1, max(0, normY))) * bounds.height
+        let pt = CGPoint(x: px, y: py)
+
+        let cgBtn: CGMouseButton = (button == 2 || button == 1) ? .right : .left
+        let evType: CGEventType
+        switch action {
+        case "down":
+            evType = (cgBtn == .right) ? .rightMouseDown : .leftMouseDown
+        case "up":
+            evType = (cgBtn == .right) ? .rightMouseUp : .leftMouseUp
+        default:
+            evType = .mouseMoved
+        }
+
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func injectScroll(deltaX: Double, deltaY: Double) {
+        guard AXIsProcessTrusted() else { return }
+        let dy = Int32(max(-120, min(120, -deltaY)))
+        let dx = Int32(max(-120, min(120, -deltaX)))
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func injectKey(keyCode: Int?, jsCode: String?, isDown: Bool, shift: Bool, ctrl: Bool, alt: Bool, meta: Bool) {
+        guard AXIsProcessTrusted() else { return }
+        guard let vk = (keyCode.map { CGKeyCode($0) }) ?? mapJSCodeToMacVK(jsCode ?? "") else { return }
+        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: isDown) {
+            var flags: CGEventFlags = []
+            if shift { flags.insert(.maskShift) }
+            if ctrl { flags.insert(.maskControl) }
+            if alt { flags.insert(.maskAlternate) }
+            if meta { flags.insert(.maskCommand) }
+            ev.flags = flags
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private static func mapJSCodeToMacVK(_ code: String) -> CGKeyCode? {
+        let map: [String: CGKeyCode] = [
+            "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7,
+            "KeyC": 8, "KeyV": 9, "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14, "KeyR": 15,
+            "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21,
+            "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
+            "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32, "BracketLeft": 33,
+            "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37, "KeyJ": 38, "Quote": 39, "KeyK": 40,
+            "Semicolon": 41, "Backslash": 42, "Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46,
+            "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51, "Escape": 53,
+            "Delete": 117, "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
+        ]
+        return map[code]
+    }
+}
