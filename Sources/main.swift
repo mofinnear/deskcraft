@@ -29,6 +29,7 @@ final class DeskCraftStore: ObservableObject {
 
     // Client connection form & peers
     @Published var connectHost: String = ""
+    @Published var connectAltHosts: [String] = []
     @Published var connectPort: String = "\(DESKCRAFT_DEFAULT_PORT)"
     @Published var connectPin: String = ""
     @Published var discoveredPeers: [DiscoveredPeer] = []
@@ -307,15 +308,48 @@ final class DeskCraftStore: ObservableObject {
 
     // MARK: Client Connection & Saved Peers
 
+    func applySmartPaste(_ raw: String) {
+        guard let parsed = ConnectionStringParser.parse(raw) else { return }
+        connectHost = parsed.host
+        connectAltHosts = parsed.altHosts
+        if let p = parsed.port { connectPort = String(p) }
+        if let pin = parsed.pin { connectPin = pin }
+    }
+
+    func pasteAndConnectFromClipboard() {
+        guard let txt = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !txt.isEmpty else {
+            toast("剪贴板为空，请先在另一台电脑点「一键复制连接口令」")
+            return
+        }
+        applySmartPaste(txt)
+        if !connectHost.isEmpty && !connectPin.isEmpty {
+            connectToPeer()
+        } else {
+            toast("已填入地址，请补充 6 位访问码")
+        }
+    }
+
     func connectToPeer() {
+        let rawHost = connectHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = ConnectionStringParser.parse(rawHost) {
+            connectHost = parsed.host
+            if !parsed.altHosts.isEmpty { connectAltHosts = parsed.altHosts }
+            if let p = parsed.port { connectPort = String(p) }
+            if let pin = parsed.pin, connectPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                connectPin = pin
+            }
+        }
         let h = connectHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let p = UInt16(connectPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? DESKCRAFT_DEFAULT_PORT
         let pin = connectPin.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !h.isEmpty, !pin.isEmpty else {
-            toast("请填写目标主机地址与 6 位访问码")
+            toast("请填写目标主机地址与 6 位访问码（或直接粘贴一键连接口令）")
             return
         }
-        client.connect(host: h, port: p, pin: pin, initialConfig: hostConfig)
+        var hosts = [h]
+        for alt in connectAltHosts where !hosts.contains(alt) { hosts.append(alt) }
+        client.connectAuto(hosts: hosts, port: p, pin: pin, initialConfig: hostConfig)
         savePeer(name: h, host: h, port: p, pin: pin)
     }
 
@@ -712,15 +746,17 @@ struct DeskCraftRootView: View {
 
                         Divider().opacity(0.15)
 
-                        // Connection endpoints (LAN + Tailscale + Zero-Install Web URL)
+                        // Single Smart Auto-Route Connect Token (LAN + Tailscale auto-failover!)
                         VStack(alignment: .leading, spacing: 9) {
-                            if let lan = store.lanIP {
-                                endpointRow(label: "局域网直连 / 浏览器控制", value: "http://\(lan):\(store.hostPort)")
+                            if let smartToken = ConnectionStringParser.buildSmartToken(
+                                lanIP: store.lanIP,
+                                tailscaleIP: store.tailscaleIP,
+                                port: store.hostPort,
+                                pin: store.hostPin
+                            ) {
+                                endpointRow(label: "一键连接口令（自动优选局域网 / 跨网直连，已含 PIN）", value: smartToken)
                             }
-                            if let ts = store.tailscaleIP {
-                                endpointRow(label: "Tailscale 跨网直连", value: "http://\(ts):\(store.hostPort)")
-                            }
-                            Text("提示：Windows、Ubuntu、iPhone 或 iPad 无需安装 App，在浏览器打开上方网址并输入 6 位访问码即可 60fps 远程控制本机。")
+                            Text("复制上面这一条口令，去另一台电脑的 DeskCraft 或浏览器直接粘贴即可自动选路秒连，无需区分局域网或 Tailscale。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.45))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -895,24 +931,30 @@ struct DeskCraftRootView: View {
     private var clientDashboard: some View {
         ScrollView {
             VStack(spacing: 18) {
-                card(title: "连接远程 DeskCraft 主机", icon: "bolt.horizontal.circle") {
+                card(title: "连接远程 DeskCraft 主机（支持粘贴一键连接口令）", icon: "bolt.horizontal.circle") {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("主机 IP / Tailscale IP").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
-                            TextField("例如 192.168.1.10 或 100.x.y.z", text: $store.connectHost)
+                            Text("一键口令 / 主机 IP").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
+                            TextField("粘贴 http://IP:17900/?pin=xxxxxx 或直接填 IP", text: $store.connectHost)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .padding(.horizontal, 10).padding(.vertical, 8)
                                 .background(bgInput)
                                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeInput, lineWidth: 1))
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .onChange(of: store.connectHost) { newVal in
+                                    if newVal.contains("://") || newVal.contains("?pin=") || newVal.contains(" ") {
+                                        store.applySmartPaste(newVal)
+                                    }
+                                }
+                                .onSubmit { store.connectToPeer() }
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text("端口").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
                             TextField("17900", text: $store.connectPort)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5, design: .monospaced))
-                                .frame(width: 78)
+                                .frame(width: 74)
                                 .padding(.horizontal, 10).padding(.vertical, 8)
                                 .background(bgInput)
                                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeInput, lineWidth: 1))
@@ -923,7 +965,7 @@ struct DeskCraftRootView: View {
                             TextField("482910", text: $store.connectPin)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5, design: .monospaced))
-                                .frame(width: 110)
+                                .frame(width: 100)
                                 .padding(.horizontal, 10).padding(.vertical, 8)
                                 .background(bgInput)
                                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeInput, lineWidth: 1))
@@ -932,10 +974,15 @@ struct DeskCraftRootView: View {
                         }
                         VStack {
                             Spacer().frame(height: 16)
-                            Button("立即连接") { store.connectToPeer() }
-                                .buttonStyle(.borderedProminent)
-                                .tint(accent)
-                                .controlSize(.regular)
+                            HStack(spacing: 6) {
+                                Button("粘贴口令直连") { store.pasteAndConnectFromClipboard() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.regular)
+                                Button("立即连接") { store.connectToPeer() }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(accent)
+                                    .controlSize(.regular)
+                            }
                         }
                     }
 
@@ -958,7 +1005,7 @@ struct DeskCraftRootView: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(peer.name).font(.system(size: 12.5, weight: .semibold))
-                                        Text("\(peer.host):\(peer.port)")
+                                        Text("\(peer.host):\(String(peer.port))")
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundColor(.white.opacity(0.5))
                                     }
@@ -989,7 +1036,7 @@ struct DeskCraftRootView: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(peer.name).font(.system(size: 12.5, weight: .semibold))
-                                        Text("\(peer.host):\(peer.port)")
+                                        Text("\(peer.host):\(String(peer.port))")
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundColor(.white.opacity(0.5))
                                     }
@@ -1254,6 +1301,20 @@ enum DeskCraftEntry {
         let envBack = try! JSONDecoder().decode(ControlEnvelope.self, from: envData)
         guard envBack.text == "DeskCraft Clipboard Test" else { fputs("FAIL: clipboard json\n", stderr); exit(1) }
 
-        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
+        // 5. Smart connection string parser test (with auto-route alt hosts)
+        let p1 = ConnectionStringParser.parse("http://192.168.1.162:17900/?pin=300458&alt=100.79.14.34")
+        guard p1?.host == "192.168.1.162" && p1?.altHosts == ["100.79.14.34"] && p1?.port == 17900 && p1?.pin == "300458" else {
+            fputs("FAIL: smart parser url+pin+alt\n", stderr); exit(1)
+        }
+        let p2 = ConnectionStringParser.parse("http://100.79.14.34:17900/")
+        guard p2?.host == "100.79.14.34" && p2?.port == 17900 && p2?.pin == nil else {
+            fputs("FAIL: smart parser url\n", stderr); exit(1)
+        }
+        let p3 = ConnectionStringParser.parse("192.168.1.162:17900 482910")
+        guard p3?.host == "192.168.1.162" && p3?.port == 17900 && p3?.pin == "482910" else {
+            fputs("FAIL: smart parser space-sep\n", stderr); exit(1)
+        }
+
+        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
     }
 }

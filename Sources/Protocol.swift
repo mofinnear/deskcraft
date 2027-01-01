@@ -1,6 +1,6 @@
 import Foundation
 
-let DESKCRAFT_VERSION = "1.1.0"
+let DESKCRAFT_VERSION = "1.1.1"
 let DESKCRAFT_DEFAULT_PORT: UInt16 = 17900
 let DESKCRAFT_FRAME_MAGIC: UInt8 = 0xDC
 
@@ -205,4 +205,80 @@ struct DiscoveredPeer: Identifiable, Equatable {
     var name: String
     var host: String
     var port: UInt16
+}
+
+// MARK: - Smart Connection String Parser (Accepts URL, deskcraft://, IP:Port PIN, or raw IP)
+
+struct ParsedConnectionTarget: Equatable {
+    var host: String
+    var altHosts: [String] = []
+    var port: UInt16?
+    var pin: String?
+
+    var allHosts: [String] {
+        var list = [host]
+        for h in altHosts where !h.isEmpty && !list.contains(h) {
+            list.append(h)
+        }
+        return list
+    }
+}
+
+enum ConnectionStringParser {
+    static func buildSmartToken(lanIP: String?, tailscaleIP: String?, port: UInt16, pin: String) -> String? {
+        let candidates = [lanIP, tailscaleIP].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let primary = candidates.first else { return nil }
+        let alts = Array(candidates.dropFirst())
+        if alts.isEmpty {
+            return "http://\(primary):\(String(port))/?pin=\(pin)"
+        }
+        return "http://\(primary):\(String(port))/?pin=\(pin)&alt=\(alts.joined(separator: ","))"
+    }
+
+    static func parse(_ raw: String) -> ParsedConnectionTarget? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Handle "ip:port pin" or "ip pin" separated by whitespace
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let firstToken = tokens[0]
+        var extractedPin: String? = (tokens.count >= 2 && tokens[1].allSatisfy(\.isNumber)) ? tokens[1] : nil
+        var altHosts: [String] = []
+
+        // Normalize scheme so URLComponents can parse cleanly
+        let candidateURL: String
+        if firstToken.contains("://") {
+            candidateURL = firstToken
+        } else {
+            candidateURL = "http://\(firstToken)"
+        }
+
+        if let comps = URLComponents(string: candidateURL), let host = comps.host, !host.isEmpty {
+            let port = comps.port.flatMap { UInt16(exactly: $0) }
+            if let qPin = comps.queryItems?.first(where: { $0.name.lowercased() == "pin" })?.value,
+               !qPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                extractedPin = qPin.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let frag = comps.fragment, !frag.isEmpty, frag.allSatisfy(\.isNumber) {
+                extractedPin = frag
+            }
+            if let qAlt = comps.queryItems?.first(where: { $0.name.lowercased() == "alt" })?.value {
+                altHosts = qAlt
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+            return ParsedConnectionTarget(host: host, altHosts: altHosts, port: port, pin: extractedPin)
+        }
+
+        // Fallback: strip any stray scheme/trailing slash
+        let cleanHost = firstToken
+            .replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "ws://", with: "")
+            .replacingOccurrences(of: "wss://", with: "")
+            .replacingOccurrences(of: "deskcraft://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanHost.isEmpty else { return nil }
+        return ParsedConnectionTarget(host: cleanHost, altHosts: [], port: nil, pin: extractedPin)
+    }
 }

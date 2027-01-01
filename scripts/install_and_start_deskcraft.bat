@@ -16,7 +16,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo [1/3] Installed DeskCraft v1.1.0 to %INSTALL_DIR%\deskcraft-agent.exe
+echo [1/3] Installed DeskCraft v1.1.1 to %INSTALL_DIR%\deskcraft-agent.exe
 
 net session >nul 2>&1
 if errorlevel 1 (
@@ -32,6 +32,6 @@ if errorlevel 1 (
 powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $sc=$ws.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\DeskCraft Host.lnk'); $sc.TargetPath='%INSTALL_DIR%\deskcraft-agent.exe'; $sc.Arguments='--port 17900'; $sc.WorkingDirectory='%INSTALL_DIR%'; $sc.Save()" >nul 2>&1
 echo [3/3] Created Desktop shortcut (with --port 17900): DeskCraft Host.lnk
 echo.
-echo Starting DeskCraft Host Agent v1.1.0...
+echo Starting DeskCraft Host Agent v1.1.1...
 "%INSTALL_DIR%\deskcraft-agent.exe" --port 17900
 pause

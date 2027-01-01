@@ -293,19 +293,17 @@
 
     // Localhost Two-Way Hub (Windows / Ubuntu / macOS)
     container.style.width = '820px';
-    const lanHtml = (localInfo.lanAddresses || []).length
-      ? localInfo.lanAddresses.map(a => `
-          <div class="epItem">
-            <div><div class="epLabel">局域网直连 [${escHtml(a.interface)}]</div><div class="epVal">${escHtml(a.ip)}:${localInfo.port}</div></div>
-            <button class="btn sm" data-copy="${escHtml(a.url)}">复制网址</button>
-          </div>`).join('')
-      : `<div class="sub">未检测到真实局域网私网网卡</div>`;
-
-    const tsHtml = (localInfo.tailscaleAddresses || []).map(a => `
-      <div class="epItem">
-        <div><div class="epLabel">Tailscale 跨网直连 [${escHtml(a.interface)}]</div><div class="epVal">${escHtml(a.ip)}:${localInfo.port}</div></div>
-        <button class="btn sm" data-copy="${escHtml(a.url)}">复制网址</button>
-      </div>`).join('');
+    // Build ONE unified Smart Connect Token (auto-routes LAN first, then Tailscale fallback!)
+    const allIps = [
+      ...(localInfo.lanAddresses || []).map(a => a.ip),
+      ...(localInfo.tailscaleAddresses || []).map(a => a.ip)
+    ].filter((ip, idx, arr) => ip && arr.indexOf(ip) === idx);
+    const primaryIp = allIps[0] || '127.0.0.1';
+    const altIps = allIps.slice(1);
+    const smartToken = altIps.length
+      ? `http://${primaryIp}:${localInfo.port}/?pin=${localInfo.pin}&alt=${altIps.join(',')}`
+      : `http://${primaryIp}:${localInfo.port}/?pin=${localInfo.pin}`;
+    const routeSummary = allIps.join('  ·  ') || '仅本机回环';
 
     const cfg = localInfo.config || currentConfig;
     const recent = loadRecentPeers();
@@ -342,13 +340,19 @@
                 <span>本机被控状态 · 在线 (${localInfo.activeClients} 台已连)</span>
                 <button id="btnRefreshPin" class="btn sm">刷新 PIN</button>
               </div>
-              <div class="epLabel">其他电脑（Mac / Ubuntu / 手机）连接本机所需 6 位访问码</div>
+              <div class="epLabel">本机 6 位访问码（已自动打包进下方一键口令）</div>
               <div class="pinDisplay" id="localPinVal">${escHtml(localInfo.pin)}</div>
-              <div class="btnRow" style="margin-bottom:14px">
-                <button id="btnCopyPin" class="btn primary sm">复制 6 位访问码</button>
+              <div class="epItem" style="margin-bottom:10px">
+                <div style="min-width:0;flex:1">
+                  <div class="epLabel">一键连接口令（自动检测局域网 / 跨网最优线路）</div>
+                  <div class="epVal">${escHtml(smartToken)}</div>
+                </div>
               </div>
-              ${lanHtml}
-              ${tsHtml}
+              <div class="btnRow" style="margin-bottom:10px">
+                <button id="btnCopySmartToken" class="btn primary" style="flex:1">一键复制连接口令</button>
+                <button id="btnCopyPin" class="btn">仅复制 PIN</button>
+              </div>
+              <div class="epLabel">已自动收录可用线路：${escHtml(routeSummary)}</div>
             </div>
             <div class="card">
               <div class="cardTitle">本机推流与剪贴板默认参数</div>
@@ -383,11 +387,11 @@
         ` : `
           <div class="grid2">
             <div class="card">
-              <div class="cardTitle">直连远程电脑（Mac / Ubuntu / Windows）</div>
-              <div class="sub">输入目标电脑上 DeskCraft 显示的局域网 IP 或 Tailscale IP（如 Mac 的 100.92.219.14）和 6 位访问码即可直连控制。</div>
+              <div class="cardTitle">直连远程电脑（粘贴一键口令即可秒连）</div>
+              <div class="sub">直接把另一台电脑复制的「一键口令」（如 http://100.92.219.14:17900/?pin=482910）粘贴进下方输入框，自动识别 IP、端口和 PIN！</div>
               <div class="row">
-                <label for="targetHostInput">目标主机 IP / Tailscale IP</label>
-                <input id="targetHostInput" type="text" placeholder="例如 100.92.219.14 或 192.168.1.10" value="${escHtml(recent[0]?.host || '')}" />
+                <label for="targetHostInput">一键连接口令 / 目标主机 IP</label>
+                <input id="targetHostInput" type="text" placeholder="粘贴 http://IP:17900/?pin=xxxxxx 或直接填 IP" value="${escHtml(recent[0]?.host || '')}" />
               </div>
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                 <div class="row">
@@ -421,6 +425,9 @@
     });
 
     if (activeHubTab === 'host') {
+      $('btnCopySmartToken').onclick = () => {
+        copyTextRobust(smartToken).then(() => showToast('✅ 已复制一键连接口令，到另一台电脑直接粘贴即可！'));
+      };
       $('btnCopyPin').onclick = () => {
         copyTextRobust(localInfo.pin).then(() => showToast('📋 已复制 6 位访问码'));
       };
@@ -453,11 +460,45 @@
         }
       };
     } else {
+      function parseSmartInput(raw) {
+        const t = (raw || '').trim();
+        if (!t) return null;
+        const parts = t.split(/\s+/);
+        let pin = (parts.length >= 2 && /^\d+$/.test(parts[1])) ? parts[1] : null;
+        let alts = [];
+        const cand = parts[0].includes('://') ? parts[0] : ('http://' + parts[0]);
+        try {
+          const u = new URL(cand);
+          if (u.searchParams.get('pin')) pin = u.searchParams.get('pin').trim();
+          if (u.searchParams.get('alt')) {
+            alts = u.searchParams.get('alt').split(',').map(s => s.trim()).filter(Boolean);
+          }
+          return { host: u.hostname, altHosts: alts, port: u.port ? parseInt(u.port, 10) : null, pin };
+        } catch {
+          return { host: parts[0].replace(/^(https?|wss?|deskcraft):\/\//i, '').replace(/\/+$/, ''), altHosts: [], port: null, pin };
+        }
+      }
+      let parsedAltHosts = [];
+      $('targetHostInput').addEventListener('input', () => {
+        const v = $('targetHostInput').value;
+        if (v.includes('://') || v.includes('?pin=') || v.includes(' ')) {
+          const p = parseSmartInput(v);
+          if (p && p.host) {
+            $('targetHostInput').value = p.host;
+            parsedAltHosts = p.altHosts || [];
+            if (p.port) $('targetPortInput').value = String(p.port);
+            if (p.pin) $('targetPinInput').value = p.pin;
+          }
+        }
+      });
       $('btnConnectRemote').onclick = () => {
-        const h = $('targetHostInput').value.trim();
-        const p = parseInt($('targetPortInput').value, 10) || 17900;
-        const pin = $('targetPinInput').value.trim();
-        connectToTarget(h, p, pin);
+        const raw = $('targetHostInput').value.trim();
+        const parsed = parseSmartInput(raw);
+        const h = (parsed && parsed.host) ? parsed.host : raw;
+        const alts = (parsed && parsed.altHosts && parsed.altHosts.length) ? parsed.altHosts : parsedAltHosts;
+        const p = (parsed && parsed.port) ? parsed.port : (parseInt($('targetPortInput').value, 10) || 17900);
+        const pin = ($('targetPinInput').value.trim()) || (parsed && parsed.pin) || '';
+        connectToTargetAuto([h, ...alts], p, pin);
       };
       $('targetPinInput').addEventListener('keydown', e => {
         if (e.key === 'Enter') $('btnConnectRemote').click();
@@ -584,27 +625,51 @@
     }
   }
 
-  function connectToTarget(host, port, pin) {
+  function connectToTargetAuto(hosts, port, pin) {
+    const list = (hosts || []).map(s => (s || '').trim()).filter((s, i, a) => s && a.indexOf(s) === i);
+    if (!list.length) { lastConnectError = '请输入连接口令或主机 IP'; renderHub(); return; }
+    if (!pin) { lastConnectError = '请输入 6 位访问码'; renderHub(); return; }
+    connectToTarget(list[0], port, pin, list.slice(1));
+  }
+
+  function connectToTarget(host, port, pin, fallbackHosts = []) {
     if (!host) { lastConnectError = '请输入目标主机 IP'; renderHub(); return; }
     if (!pin) { lastConnectError = '请输入 6 位访问码'; renderHub(); return; }
     lastConnectError = '';
     const errEl = $('connectErr');
-    if (errEl) errEl.textContent = `正在连接 ${host}:${port}…`;
+    if (errEl) errEl.textContent = `正在自动检测线路并连接 ${host}:${port}…`;
 
     if (ws) { try { ws.close(); } catch {} }
     const proto = (location.protocol === 'https:' && host === location.hostname) ? 'wss' : 'ws';
     const targetAddr = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
-    ws = new WebSocket(`${proto}://${targetAddr}/ws`);
-    ws.binaryType = 'arraybuffer';
+    const curWs = new WebSocket(`${proto}://${targetAddr}/ws`);
+    ws = curWs;
+    curWs.binaryType = 'arraybuffer';
 
-    ws.onopen = () => {
+    let failoverTimer = null;
+    if (fallbackHosts.length > 0) {
+      failoverTimer = setTimeout(() => {
+        if (!authed && ws === curWs && curWs.readyState !== WebSocket.OPEN) {
+          try { curWs.close(); } catch {}
+          connectToTarget(fallbackHosts[0], port, pin, fallbackHosts.slice(1));
+        }
+      }, 2200);
+    }
+
+    curWs.onopen = () => {
+      clearTimeout(failoverTimer);
       sendCtrl({ type: 'auth', pin, clientName: localInfo ? localInfo.hostName : 'Web Browser', config: currentConfig });
     };
 
-    ws.onerror = () => {
-      if (!authed) {
-        lastConnectError = `无法连接到 ${host}:${port}，请确认对方已开启 DeskCraft 且端口放行`;
-        renderHub();
+    curWs.onerror = () => {
+      clearTimeout(failoverTimer);
+      if (!authed && ws === curWs) {
+        if (fallbackHosts.length > 0) {
+          connectToTarget(fallbackHosts[0], port, pin, fallbackHosts.slice(1));
+        } else {
+          lastConnectError = `无法连接到 ${host}:${port}，请确认对方已开启 DeskCraft 且端口放行`;
+          renderHub();
+        }
       }
     };
 
@@ -649,7 +714,9 @@
       }
     };
 
-    ws.onclose = () => {
+    curWs.onclose = () => {
+      clearTimeout(failoverTimer);
+      if (ws !== curWs) return;
       clearInterval(pingTimer);
       if (authed) {
         authed = false;
@@ -852,7 +919,14 @@
   };
   $('btnDisconnect').onclick = () => ws?.close();
 
-  refreshLocalInfo();
+  refreshLocalInfo().then(() => {
+    // Auto-connect immediately when opened via 1-click link http://IP:17900/?pin=xxxxxx
+    const urlPin = new URLSearchParams(location.search).get('pin');
+    if (urlPin && !localInfo) {
+      try { history.replaceState(null, '', location.pathname); } catch {}
+      connectToTarget(location.hostname, location.port || (location.protocol === 'https:' ? 443 : 80), urlPin.trim());
+    }
+  });
 })();
 </script>
 </body>

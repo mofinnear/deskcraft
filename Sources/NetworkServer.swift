@@ -534,24 +534,45 @@ final class DeskCraftClientSession: ObservableObject {
 
     private var wsTask: URLSessionWebSocketTask?
     private var sessionId = UUID()
+    private var pendingFallbackHosts: [String] = []
+    private var pendingPort: UInt16 = DESKCRAFT_DEFAULT_PORT
+    private var pendingPin: String = ""
     private let decoder = H264HardwareDecoder()
     private var frameCounter = 0
     private var byteCounter = 0
     private var statsTimer: Timer?
     var onRemoteClipboard: ((String) -> Void)?
 
+    func connectAuto(hosts: [String], port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
+        let cleaned = hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = cleaned.first else {
+            statusText = "无效地址"
+            return
+        }
+        pendingFallbackHosts = Array(cleaned.dropFirst())
+        pendingPort = port
+        pendingPin = pin
+        connectSingle(host: first, port: port, pin: pin, initialConfig: initialConfig)
+    }
+
     func connect(host: String, port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
-        disconnect()
+        connectAuto(hosts: [host], port: port, pin: pin, initialConfig: initialConfig)
+    }
+
+    private func connectSingle(host: String, port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
+        disconnect(clearFallbacks: false)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: "ws://\(cleanHost):\(port)/ws") else {
             statusText = "无效地址"
             return
         }
-        statusText = "正在连接 \(cleanHost):\(port)…"
+        statusText = "正在自动探测并连接 \(cleanHost):\(String(port))…"
         activeConfig = initialConfig
         let sid = UUID()
         sessionId = sid
-        let task = URLSession.shared.webSocketTask(with: url)
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = pendingFallbackHosts.isEmpty ? 8 : 2.5
+        let task = URLSession(configuration: cfg).webSocketTask(with: url)
         task.maximumMessageSize = 32 * 1024 * 1024
         wsTask = task
         task.resume()
@@ -566,8 +587,9 @@ final class DeskCraftClientSession: ObservableObject {
         startStatsTimer()
     }
 
-    func disconnect() {
+    func disconnect(clearFallbacks: Bool = true) {
         sessionId = UUID()
+        if clearFallbacks { pendingFallbackHosts.removeAll() }
         statsTimer?.invalidate()
         statsTimer = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
@@ -646,8 +668,14 @@ final class DeskCraftClientSession: ObservableObject {
             case .failure(let err):
                 Task { @MainActor in
                     if self.sessionId == sid {
-                        self.statusText = "连接已断开：\(err.localizedDescription)"
-                        self.disconnect()
+                        if !self.isConnected, !self.pendingFallbackHosts.isEmpty {
+                            let nextHost = self.pendingFallbackHosts.removeFirst()
+                            self.statusText = "当前线路不可达，自动切换至 \(nextHost)…"
+                            self.connectSingle(host: nextHost, port: self.pendingPort, pin: self.pendingPin, initialConfig: self.activeConfig)
+                        } else {
+                            self.statusText = "连接已断开：\(err.localizedDescription)"
+                            self.disconnect()
+                        }
                     }
                 }
             }
