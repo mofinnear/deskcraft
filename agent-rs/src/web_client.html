@@ -107,6 +107,12 @@
     border-radius: 9px; margin-bottom: 7px;
   }
   .peerItem:last-child { margin-bottom: 0; }
+  .trustBadge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600;
+    background: rgba(52, 211, 153, 0.16); color: #34d399;
+    border: 1px solid rgba(52, 211, 153, 0.35);
+  }
   .collapseBtn {
     background: transparent; border: none; color: var(--muted); font-size: 12px;
     font-weight: 600; cursor: pointer; padding: 4px 0; display: inline-flex; align-items: center; gap: 5px;
@@ -239,6 +245,10 @@
   let pingTimer = null;
   let decodingJpeg = false;
   let localInfo = null;
+  let trustedDevices = [];
+  let pendingConnectHosts = [];
+  let pendingUsedTrustToken = false;
+  let pendingAttemptedPin = '';
   let activeHubTab = 'host'; // 'host' | 'client'
   let showAdvancedSettings = false;
   let showFineQuality = false;
@@ -303,13 +313,54 @@
     }
   }
 
+  function getOrCreateDeviceId() {
+    try {
+      let id = (localStorage.getItem('deskcraft.deviceId') || '').trim();
+      if (id) return id;
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        id = window.crypto.randomUUID().toLowerCase();
+      } else {
+        const bytes = new Uint8Array(16);
+        if (window.crypto && window.crypto.getRandomValues) {
+          window.crypto.getRandomValues(bytes);
+        } else {
+          for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+        }
+        id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      }
+      localStorage.setItem('deskcraft.deviceId', id);
+      return id;
+    } catch {
+      return 'web-' + Math.random().toString(36).slice(2, 12);
+    }
+  }
+
   function sanitizePeerEntry(p) {
     if (!p || !p.host) return null;
     const parsed = parseSmartInput(String(p.host));
     const cleanHost = (parsed && parsed.host) ? parsed.host : String(p.host).trim();
     if (!cleanHost) return null;
     const cleanPort = (parsed && parsed.port) ? parsed.port : (Number(p.port) || 17900);
-    return { host: cleanHost, port: cleanPort, pin: String(p.pin || '').trim() };
+    const hosts = [cleanHost];
+    if (Array.isArray(p.hosts)) {
+      for (const h of p.hosts) {
+        const hp = parseSmartInput(String(h || ''));
+        const ch = (hp && hp.host) ? hp.host : String(h || '').trim();
+        if (ch && !hosts.includes(ch)) hosts.push(ch);
+      }
+    }
+    const cleanToken = String(p.trustToken || '').trim();
+    const hasTrust = Boolean(p.isTrusted && cleanToken);
+    const cleanName = String(p.name || '').trim() || cleanHost;
+    return {
+      host: cleanHost,
+      hosts,
+      port: cleanPort,
+      pin: String(p.pin || '').trim(),
+      name: cleanName,
+      trustToken: hasTrust ? cleanToken : '',
+      isTrusted: hasTrust
+    };
   }
 
   function loadRecentPeers() {
@@ -331,20 +382,50 @@
         }
       }
       if (changed) {
-        localStorage.setItem('deskcraft.recentPeers', JSON.stringify(cleaned.slice(0, 8)));
+        localStorage.setItem('deskcraft.recentPeers', JSON.stringify(cleaned.slice(0, 12)));
       }
-      return cleaned.slice(0, 8);
+      return cleaned.slice(0, 12);
     } catch {
       return [];
     }
   }
 
-  function saveRecentPeer(host, port, pin) {
-    const clean = sanitizePeerEntry({ host, port, pin });
+  function findSavedPeer(hosts, port) {
+    const lowerSet = new Set((hosts || []).map(h => String(h || '').trim().toLowerCase()).filter(Boolean));
+    return loadRecentPeers().find(p =>
+      Number(p.port) === Number(port) &&
+      (p.hosts || [p.host]).some(h => lowerSet.has(h.toLowerCase()))
+    ) || null;
+  }
+
+  function saveRecentPeer(host, port, pin, extra = {}) {
+    const allHosts = [host, ...(Array.isArray(extra.hosts) ? extra.hosts : [])];
+    const existing = findSavedPeer(allHosts, port);
+    const clean = sanitizePeerEntry({
+      host,
+      hosts: [...allHosts, ...(existing?.hosts || [])],
+      port,
+      pin: pin || existing?.pin || '',
+      name: extra.name || existing?.name || host,
+      trustToken: extra.trustToken || existing?.trustToken || '',
+      isTrusted: Boolean(extra.isTrusted || extra.trustToken || existing?.isTrusted)
+    });
     if (!clean) return;
-    let list = loadRecentPeers().filter(p => !(p.host.toLowerCase() === clean.host.toLowerCase() && Number(p.port) === clean.port));
+    const cleanLower = new Set(clean.hosts.map(h => h.toLowerCase()));
+    let list = loadRecentPeers().filter(p => !(Number(p.port) === clean.port && (p.hosts || [p.host]).some(h => cleanLower.has(h.toLowerCase()))));
     list.unshift(clean);
-    if (list.length > 8) list = list.slice(0, 8);
+    if (list.length > 12) list = list.slice(0, 12);
+    try { localStorage.setItem('deskcraft.recentPeers', JSON.stringify(list)); } catch {}
+  }
+
+  function clearPeerTrust(host, port) {
+    const lower = String(host || '').trim().toLowerCase();
+    const list = loadRecentPeers().map(p => {
+      if (Number(p.port) === Number(port) && (p.hosts || [p.host]).some(h => h.toLowerCase() === lower)) {
+        return { ...p, trustToken: '', isTrusted: false };
+      }
+      return p;
+    });
     try { localStorage.setItem('deskcraft.recentPeers', JSON.stringify(list)); } catch {}
   }
 
@@ -354,6 +435,28 @@
     renderHub();
   }
 
+  function formatPairedTime(unixSec) {
+    if (!unixSec) return '';
+    try {
+      const d = new Date(Number(unixSec) * 1000);
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    } catch {
+      return '';
+    }
+  }
+
+  async function refreshTrustedDevices() {
+    if (!localInfo) { trustedDevices = []; return; }
+    try {
+      const resp = await fetch('/api/local-trusted', { cache: 'no-store' });
+      if (resp.ok) {
+        const data = await resp.json();
+        trustedDevices = Array.isArray(data) ? data : (Array.isArray(data?.devices) ? data.devices : []);
+      }
+    } catch {}
+  }
+
   async function refreshLocalInfo() {
     try {
       const resp = await fetch('/api/local-info', { cache: 'no-store' });
@@ -361,28 +464,42 @@
     } catch {
       localInfo = null;
     }
+    if (localInfo) {
+      await refreshTrustedDevices();
+    } else {
+      trustedDevices = [];
+    }
     renderHub();
   }
 
   function renderHub() {
     const container = $('hubContainer');
     if (!localInfo) {
+      const remotePort = Number(location.port || (location.protocol === 'https:' ? 443 : 80));
+      const pairedRemote = findSavedPeer([location.hostname], remotePort);
+      const hasRemoteTrust = Boolean(pairedRemote && pairedRemote.isTrusted && pairedRemote.trustToken);
       container.style.width = '360px';
       container.innerHTML = `
         <div class="hubBody">
           <div class="brand" style="margin-bottom:8px"><span class="dot"></span>DeskCraft</div>
-          <div class="sub">输入主机上显示的 6 位访问码，开始低延迟远程控制与双向剪贴板同步。</div>
+          <div class="sub">${hasRemoteTrust ? '此设备已配对信任，可直接免密连接，或输入新访问码重新配对。' : '输入主机上显示的 6 位访问码，开始低延迟远程控制与双向剪贴板同步。'}</div>
+          ${hasRemoteTrust ? `<button id="remoteTrustBtn" class="btn primary lg full" style="margin-top:0;margin-bottom:12px">免密直连</button>` : ''}
           <div class="row">
             <label for="remotePinInput">6 位访问码 (PIN)</label>
             <input id="remotePinInput" type="text" inputmode="numeric" maxlength="12" placeholder="例如 482910" autocomplete="off" />
           </div>
-          <button id="remoteConnectBtn" class="btn primary lg full">立即连接</button>
+          <button id="remoteConnectBtn" class="btn ${hasRemoteTrust ? '' : 'primary'} lg full">${hasRemoteTrust ? '使用访问码连接' : '立即连接'}</button>
           <div id="connectErr" class="err">${escHtml(lastConnectError)}</div>
         </div>
       `;
+      if (hasRemoteTrust && $('remoteTrustBtn')) {
+        $('remoteTrustBtn').onclick = () => {
+          connectToTargetAuto(pairedRemote.hosts || [location.hostname], remotePort, '', pairedRemote.trustToken);
+        };
+      }
       $('remoteConnectBtn').onclick = () => {
         const pin = $('remotePinInput').value.trim();
-        connectToTarget(location.hostname, location.port || (location.protocol === 'https:' ? 443 : 80), pin);
+        connectToTargetAuto([location.hostname], remotePort, pin);
       };
       $('remotePinInput').addEventListener('keydown', e => {
         if (e.key === 'Enter') $('remoteConnectBtn').click();
@@ -405,17 +522,36 @@
     const cfg = localInfo.config || currentConfig;
     const recent = loadRecentPeers();
     const recentHtml = recent.length
-      ? recent.map(p => `
+      ? recent.map((p, idx) => {
+          const isPaired = Boolean(p.isTrusted && p.trustToken);
+          const hostsLabel = (p.hosts && p.hosts.length ? p.hosts : [p.host]).join(' · ');
+          return `
           <div class="peerItem">
-            <div>
-              <div style="font-size:12.5px;font-weight:600">${escHtml(p.host)}:${Number(p.port)}</div>
+            <div style="min-width:0;flex:1">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span style="font-size:12.5px;font-weight:600">${escHtml(p.name || p.host)}</span>
+                ${isPaired ? '<span class="trustBadge">免密直连</span>' : ''}
+              </div>
+              <div style="font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(hostsLabel)}:${Number(p.port)}</div>
             </div>
             <div style="display:flex;gap:6px">
-              <button class="btn primary sm" data-reconn-host="${escHtml(p.host)}" data-reconn-port="${Number(p.port)}" data-reconn-pin="${escHtml(p.pin)}">连接</button>
+              <button class="btn primary sm" data-reconn-idx="${idx}">${isPaired ? '免密直连' : '连接'}</button>
               <button class="btn sm" data-del-host="${escHtml(p.host)}" data-del-port="${Number(p.port)}">删</button>
             </div>
-          </div>`).join('')
+          </div>`;
+        }).join('')
       : `<div class="sub" style="margin-bottom:0">连接过的设备会保存在这里，下次点一下就能连。</div>`;
+
+    const trustedHtml = trustedDevices.length
+      ? trustedDevices.map(d => `
+          <div class="peerItem">
+            <div style="min-width:0;flex:1">
+              <div style="font-size:12.5px;font-weight:600">${escHtml(d.deviceName || '未命名设备')}</div>
+              <div style="font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace;margin-top:2px">配对于 ${escHtml(formatPairedTime(d.pairedAt))} · ID ${escHtml(String(d.deviceId || '').slice(0, 8))}</div>
+            </div>
+            <button class="btn sm" style="color:#ff7b7b" data-revoke-id="${escHtml(d.deviceId)}">取消信任</button>
+          </div>`).join('')
+      : `<div class="sub" style="margin-bottom:0">暂无已信任的设备。对方首次输入 6 位访问码连入本机后会自动配对，之后可免口令直连；你随时可以在这里一键撤销。</div>`;
 
     const isEco = cfg.resolution === '540p' && cfg.fps <= 20 && cfg.maxBitrateMbps <= 2.0;
     const isBal = cfg.resolution === '720p' && cfg.fps === 30 && Math.abs(cfg.maxBitrateMbps - 3.0) < 0.6;
@@ -537,6 +673,11 @@
               <input id="hClip" type="checkbox" style="width:auto" ${cfg.clipboardSync?'checked':''} />
               <label for="hClip" style="margin:0;color:#fff;font-size:12px">两台电脑互通复制粘贴（剪贴板同步）</label>
             </div>
+          </div>
+
+          <div class="card">
+            <div class="cardTitle">已信任的电脑 (${trustedDevices.length})</div>
+            ${trustedHtml}
           </div>
 
           <div class="card">
@@ -672,13 +813,17 @@
           if (e.key === 'Enter' && $('btnConnectManual')) $('btnConnectManual').click();
         });
       }
-      container.querySelectorAll('[data-reconn-host]').forEach(btn => {
+      container.querySelectorAll('[data-reconn-idx]').forEach(btn => {
         btn.onclick = () => {
-          connectToTarget(
-            btn.getAttribute('data-reconn-host'),
-            parseInt(btn.getAttribute('data-reconn-port'), 10) || 17900,
-            btn.getAttribute('data-reconn-pin')
-          );
+          const idx = parseInt(btn.getAttribute('data-reconn-idx'), 10);
+          const p = recent[idx];
+          if (!p) return;
+          const hosts = (p.hosts && p.hosts.length) ? p.hosts : [p.host];
+          if (p.isTrusted && p.trustToken) {
+            connectToTargetAuto(hosts, Number(p.port) || 17900, '', p.trustToken);
+          } else {
+            connectToTargetAuto(hosts, Number(p.port) || 17900, p.pin || '');
+          }
         };
       });
       container.querySelectorAll('[data-del-host]').forEach(btn => {
@@ -772,6 +917,22 @@
         }
       };
       $('btnCopyClashRule').onclick = () => copyTextRobust(clashSnippet).then(() => showToast('✅ 已复制通用直连规则'));
+      container.querySelectorAll('[data-revoke-id]').forEach(btn => {
+        btn.onclick = async () => {
+          const did = btn.getAttribute('data-revoke-id');
+          if (!did) return;
+          const r = await fetch('/api/local-trusted/revoke', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: did })
+          });
+          if (r.ok) {
+            await refreshTrustedDevices();
+            renderHub();
+            showToast('已取消对该设备的信任');
+          }
+        };
+      });
     }
   }
 
@@ -882,16 +1043,25 @@
     }
   }
 
-  function connectToTargetAuto(hosts, port, pin) {
+  function connectToTargetAuto(hosts, port, pin, trustToken = '') {
     const list = (hosts || []).map(s => (s || '').trim()).filter((s, i, a) => s && a.indexOf(s) === i);
     if (!list.length) { lastConnectError = '请输入连接口令或主机 IP'; renderHub(); return; }
-    if (!pin) { lastConnectError = '请输入 6 位访问码'; renderHub(); return; }
-    connectToTarget(list[0], port, pin, list.slice(1));
+    const cleanPin = (pin || '').trim();
+    const saved = !trustToken ? findSavedPeer(list, port) : null;
+    const effToken = (trustToken || (saved && saved.isTrusted ? saved.trustToken : '') || '').trim();
+    if (!cleanPin && !effToken) { lastConnectError = '请输入 6 位访问码'; renderHub(); return; }
+    pendingConnectHosts = list;
+    pendingAttemptedPin = cleanPin;
+    pendingUsedTrustToken = Boolean(!cleanPin && effToken);
+    connectToTarget(list[0], port, cleanPin, list.slice(1), effToken);
   }
 
-  function connectToTarget(host, port, pin, fallbackHosts = []) {
+  function connectToTarget(host, port, pin, fallbackHosts = [], trustToken = '') {
     if (!host) { lastConnectError = '请输入目标主机 IP'; renderHub(); return; }
-    if (!pin) { lastConnectError = '请输入 6 位访问码'; renderHub(); return; }
+    const cleanPin = (pin || '').trim();
+    const effToken = (trustToken || '').trim();
+    if (!cleanPin && !effToken) { lastConnectError = '请输入 6 位访问码'; renderHub(); return; }
+    if (!pendingConnectHosts.length) pendingConnectHosts = [host, ...fallbackHosts];
     lastConnectError = '';
     const errEl = $('connectErr');
     if (errEl) errEl.textContent = `正在自动检测线路并连接 ${host}:${port}…`;
@@ -908,21 +1078,29 @@
       failoverTimer = setTimeout(() => {
         if (!authed && ws === curWs && curWs.readyState !== WebSocket.OPEN) {
           try { curWs.close(); } catch {}
-          connectToTarget(fallbackHosts[0], port, pin, fallbackHosts.slice(1));
+          connectToTarget(fallbackHosts[0], port, cleanPin, fallbackHosts.slice(1), effToken);
         }
       }, 2200);
     }
 
     curWs.onopen = () => {
       clearTimeout(failoverTimer);
-      sendCtrl({ type: 'auth', pin, clientName: localInfo ? localInfo.hostName : 'Web Browser', config: currentConfig });
+      sendCtrl({
+        type: 'auth',
+        pin: cleanPin,
+        clientName: localInfo ? localInfo.hostName : 'Web Browser',
+        deviceId: getOrCreateDeviceId(),
+        trustToken: effToken || undefined,
+        trustDevice: true,
+        config: currentConfig
+      });
     };
 
     curWs.onerror = () => {
       clearTimeout(failoverTimer);
       if (!authed && ws === curWs) {
         if (fallbackHosts.length > 0) {
-          connectToTarget(fallbackHosts[0], port, pin, fallbackHosts.slice(1));
+          connectToTarget(fallbackHosts[0], port, cleanPin, fallbackHosts.slice(1), effToken);
         } else {
           lastConnectError = `无法连接到 ${host}:${port}，请确认对方已开启 DeskCraft 且端口放行`;
           renderHub();
@@ -936,19 +1114,32 @@
         try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === 'auth_ok') {
           authed = true;
-          if (localInfo && host !== '127.0.0.1' && host !== 'localhost') {
-            saveRecentPeer(host, port, pin);
+          const allHosts = pendingConnectHosts.length ? pendingConnectHosts : [host];
+          const issuedToken = msg.trustToken || effToken || '';
+          const paired = Boolean(msg.trustToken || msg.trustedPaired || effToken);
+          if (!(localInfo && (host === '127.0.0.1' || host === 'localhost'))) {
+            saveRecentPeer(host, port, cleanPin, {
+              hosts: allHosts,
+              name: msg.hostName || host,
+              trustToken: issuedToken,
+              isTrusted: paired
+            });
           }
           if (msg.config) currentConfig = msg.config;
           if (msg.displays) displays = msg.displays;
           $('mHost').textContent = msg.hostName || host;
           $('hubOverlay').style.display = 'none';
           $('hud').style.display = 'flex';
-          showToast(`已连接到 ${msg.hostName || host}`);
+          showToast(msg.trustToken ? `已连接到 ${msg.hostName || host} · 已记住免密信任` : `已连接到 ${msg.hostName || host}`);
           canvas.focus();
           startStatsLoop();
         } else if (msg.type === 'auth_fail') {
-          lastConnectError = msg.message || '访问码不正确';
+          if (pendingUsedTrustToken) {
+            clearPeerTrust(host, port);
+            lastConnectError = '对方已取消信任，请重新粘贴连接口令';
+          } else {
+            lastConnectError = msg.message || '访问码不正确';
+          }
           ws.close();
           renderHub();
         } else if (msg.type === 'pong' && msg.ts) {
@@ -1212,7 +1403,7 @@
     const urlPin = new URLSearchParams(location.search).get('pin');
     if (urlPin && !localInfo) {
       try { history.replaceState(null, '', location.pathname); } catch {}
-      connectToTarget(location.hostname, location.port || (location.protocol === 'https:' ? 443 : 80), urlPin.trim());
+      connectToTargetAuto([location.hostname], location.port || (location.protocol === 'https:' ? 443 : 80), urlPin.trim());
     }
   });
 })();

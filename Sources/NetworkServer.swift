@@ -877,6 +877,122 @@ final class HostPeerConnection: @unchecked Sendable {
     }
 }
 
+// MARK: - Trusted Device Store (~/Library/Application Support/DeskCraft/trusted_devices.json)
+
+final class TrustedDeviceStore: @unchecked Sendable {
+    private let storageURL: URL?
+    private let lock = NSLock()
+    private var records: [TrustedDeviceRecord] = []
+
+    init(storageURL: URL? = nil) {
+        if let storageURL {
+            self.storageURL = storageURL
+        } else {
+            self.storageURL = Self.defaultStorageURL()
+        }
+        self.records = Self.loadFromDisk(self.storageURL)
+    }
+
+    static func defaultStorageURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("DeskCraft", isDirectory: true)
+            .appendingPathComponent("trusted_devices.json", isDirectory: false)
+    }
+
+    static func sha256Hex(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func generateRandomHexToken() -> String {
+        let key = SymmetricKey(size: .bits256)
+        return key.withUnsafeBytes { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard !ab.isEmpty, ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count {
+            diff |= ab[i] ^ bb[i]
+        }
+        return diff == 0
+    }
+
+    func verify(deviceId: String, trustToken: String) -> Bool {
+        let did = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tok = trustToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !did.isEmpty, !tok.isEmpty else { return false }
+        let suppliedHash = Self.sha256Hex(tok)
+        return lock.withLock {
+            guard let rec = records.first(where: { $0.deviceId == did }) else { return false }
+            return Self.constantTimeEqual(rec.tokenHash, suppliedHash)
+        }
+    }
+
+    func pair(deviceId: String, deviceName: String) -> String {
+        let did = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty ? "Client" : cleanName
+        let token = Self.generateRandomHexToken()
+        let record = TrustedDeviceRecord(
+            deviceId: did,
+            deviceName: finalName,
+            tokenHash: Self.sha256Hex(token),
+            pairedAt: UInt64(max(0, Date().timeIntervalSince1970))
+        )
+        let snapshot: [TrustedDeviceRecord] = lock.withLock {
+            records.removeAll { $0.deviceId == did }
+            records.append(record)
+            return records
+        }
+        Self.saveToDisk(storageURL, records: snapshot)
+        return token
+    }
+
+    func list() -> [TrustedDeviceRecord] {
+        lock.withLock {
+            records.sorted { $0.pairedAt > $1.pairedAt }
+        }
+    }
+
+    @discardableResult
+    func revoke(deviceId: String) -> Bool {
+        let did = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !did.isEmpty else { return false }
+        let result: (Bool, [TrustedDeviceRecord]) = lock.withLock {
+            let before = records.count
+            records.removeAll { $0.deviceId == did }
+            return (records.count < before, records)
+        }
+        if result.0 {
+            Self.saveToDisk(storageURL, records: result.1)
+        }
+        return result.0
+    }
+
+    private static func loadFromDisk(_ url: URL?) -> [TrustedDeviceRecord] {
+        guard let url, let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([TrustedDeviceRecord].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func saveToDisk(_ url: URL?, records: [TrustedDeviceRecord]) {
+        guard let url else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(records) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 // MARK: - DeskCraft Host Server (HTTP + WebSocket + Bonjour mDNS)
 
 final class DeskCraftHostServer: @unchecked Sendable {
@@ -1050,14 +1166,24 @@ final class DeskCraftClientSession: ObservableObject {
     private var wsTask: URLSessionWebSocketTask?
     private var sessionId = UUID()
     private var pendingFallbackHosts: [String] = []
+    private(set) var attemptedHosts: [String] = []
+    private(set) var connectedHost: String = ""
+    private(set) var connectedPort: UInt16 = DESKCRAFT_DEFAULT_PORT
     private var pendingPort: UInt16 = DESKCRAFT_DEFAULT_PORT
     private var pendingPin: String = ""
+    private var pendingDeviceId: String? = nil
+    private var pendingTrustToken: String? = nil
+    private var pendingTrustDevice: Bool = true
+    private var usedTrustTokenOnly: Bool = false
     private let decoder = H264HardwareDecoder()
     private var frameCounter = 0
     private var byteCounter = 0
     private var statsTimer: Timer?
     private var lastKeyframeRequestAt: Date = .distantPast
     var onRemoteClipboard: ((String) -> Void)?
+    var onTrustTokenIssued: ((String, String) -> Void)?
+    var onTrustTokenRejected: ((String, UInt16) -> Void)?
+    var onAuthConnected: ((String) -> Void)?
 
     init() {
         decoder.onNeedKeyframe = { [weak self] in
@@ -1071,7 +1197,15 @@ final class DeskCraftClientSession: ObservableObject {
         }
     }
 
-    func connectAuto(hosts: [String], port: UInt16, pin: String, initialConfig: StreamQualityConfig) {
+    func connectAuto(
+        hosts: [String],
+        port: UInt16,
+        pin: String,
+        initialConfig: StreamQualityConfig,
+        deviceId: String? = nil,
+        trustToken: String? = nil,
+        trustDevice: Bool = true
+    ) {
         let cleaned = hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         var unique: [String] = []
         for h in cleaned where !unique.contains(h) {
@@ -1081,15 +1215,29 @@ final class DeskCraftClientSession: ObservableObject {
             statusText = "无效地址"
             return
         }
+        let cleanPin = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = trustToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        attemptedHosts = unique
         pendingPort = port
-        pendingPin = pin
+        pendingPin = cleanPin
+        pendingDeviceId = deviceId
+        pendingTrustToken = (cleanToken?.isEmpty == false) ? cleanToken : nil
+        pendingTrustDevice = trustDevice
+        usedTrustTokenOnly = cleanPin.isEmpty && (pendingTrustToken != nil)
         if unique.count == 1 {
             pendingFallbackHosts = []
-            connectSingle(host: first, port: port, pin: pin, initialConfig: initialConfig)
+            connectSingle(host: first, port: port, pin: cleanPin, initialConfig: initialConfig)
             return
         }
 
         disconnect(clearFallbacks: true)
+        attemptedHosts = unique
+        pendingPort = port
+        pendingPin = cleanPin
+        pendingDeviceId = deviceId
+        pendingTrustToken = (cleanToken?.isEmpty == false) ? cleanToken : nil
+        pendingTrustDevice = trustDevice
+        usedTrustTokenOnly = cleanPin.isEmpty && (pendingTrustToken != nil)
         activeConfig = initialConfig
         let probeSid = UUID()
         sessionId = probeSid
@@ -1100,11 +1248,11 @@ final class DeskCraftClientSession: ObservableObject {
             if let winner = await self.raceHealthiestHost(hosts: unique, port: port) {
                 guard self.sessionId == probeSid else { return }
                 self.pendingFallbackHosts = unique.filter { $0 != winner }
-                self.connectSingle(host: winner, port: port, pin: pin, initialConfig: initialConfig)
+                self.connectSingle(host: winner, port: port, pin: cleanPin, initialConfig: initialConfig)
             } else {
                 guard self.sessionId == probeSid else { return }
                 self.pendingFallbackHosts = Array(unique.dropFirst())
-                self.connectSingle(host: first, port: port, pin: pin, initialConfig: initialConfig)
+                self.connectSingle(host: first, port: port, pin: cleanPin, initialConfig: initialConfig)
             }
         }
     }
@@ -1156,6 +1304,8 @@ final class DeskCraftClientSession: ObservableObject {
             statusText = "无效地址"
             return
         }
+        connectedHost = cleanHost
+        connectedPort = port
         statusText = "正在自动探测并连接 \(cleanHost):\(String(port))…"
         activeConfig = initialConfig
         let sid = UUID()
@@ -1173,6 +1323,9 @@ final class DeskCraftClientSession: ObservableObject {
             type: "auth",
             pin: pin,
             clientName: Host.current().localizedName ?? "DeskCraft Mac",
+            deviceId: pendingDeviceId,
+            trustToken: pendingTrustToken,
+            trustDevice: pendingTrustDevice,
             config: initialConfig
         ))
         receiveLoop(task: task, sid: sid)
@@ -1279,12 +1432,22 @@ final class DeskCraftClientSession: ObservableObject {
         switch env.type {
         case "auth_ok":
             isConnected = true
-            remoteHostName = env.hostName ?? "远程主机"
+            remoteHostName = env.hostName ?? (connectedHost.isEmpty ? "远程主机" : connectedHost)
             if let cfg = env.config { activeConfig = cfg }
             if let ds = env.displays { remoteDisplays = ds }
             statusText = "已连接到 \(remoteHostName)"
+            if let tok = env.trustToken, !tok.isEmpty {
+                onTrustTokenIssued?(remoteHostName, tok)
+            } else {
+                onAuthConnected?(remoteHostName)
+            }
         case "auth_fail":
-            statusText = env.message ?? "访问码不正确"
+            if usedTrustTokenOnly {
+                statusText = "对方已取消信任，请重新粘贴连接口令"
+                onTrustTokenRejected?(connectedHost, connectedPort)
+            } else {
+                statusText = env.message ?? "访问码不正确"
+            }
             disconnect()
         case "pong":
             if let ts = env.ts {

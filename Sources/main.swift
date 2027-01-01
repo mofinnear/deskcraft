@@ -38,11 +38,14 @@ final class DeskCraftStore: ObservableObject {
     @Published var connectPin: String = ""
     @Published var discoveredPeers: [DiscoveredPeer] = []
     @Published var savedPeers: [SavedPeer] = []
+    @Published var trustedDevices: [TrustedDeviceRecord] = []
     @Published var statusToast: String? = nil
 
     let client = DeskCraftClientSession()
+    let localDeviceId: String
     private let capture = ScreenCaptureEngine()
     private let server = DeskCraftHostServer()
+    private let trustedStore = TrustedDeviceStore()
     private let clipboard = ClipboardSyncManager()
     private let lanBrowser = LANPeerBrowser()
     private var toastId = UUID()
@@ -50,7 +53,16 @@ final class DeskCraftStore: ObservableObject {
     private var authLockoutUntil: Date = .distantPast
 
     init() {
+        if let existingId = UserDefaults.standard.string(forKey: "deskcraft.localDeviceId"),
+           !existingId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.localDeviceId = existingId
+        } else {
+            let newId = UUID().uuidString.lowercased()
+            UserDefaults.standard.set(newId, forKey: "deskcraft.localDeviceId")
+            self.localDeviceId = newId
+        }
         self.hostPin = Self.generateRandomPin()
+        self.trustedDevices = trustedStore.list()
         loadSavedPeers()
         refreshNetworkAndPermissions()
         wireCallbacks()
@@ -98,6 +110,16 @@ final class DeskCraftStore: ObservableObject {
         client.onRemoteClipboard = { [weak self] text in
             self?.clipboard.applyRemoteText(text)
             self?.toast("📋 已同步远端剪贴板")
+        }
+
+        client.onTrustTokenIssued = { [weak self] hostName, token in
+            self?.handleTrustTokenIssued(hostName: hostName, token: token)
+        }
+        client.onAuthConnected = { [weak self] hostName in
+            self?.handleAuthConnected(hostName: hostName)
+        }
+        client.onTrustTokenRejected = { [weak self] host, port in
+            self?.handleTrustTokenRejected(host: host, port: port)
         }
 
         lanBrowser.onPeersUpdated = { [weak self] peers in
@@ -268,6 +290,40 @@ final class DeskCraftStore: ObservableObject {
         switch env.type {
         case "auth":
             guard !peer.isAuthenticated else { return }
+            let suppliedDeviceId = (env.deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let suppliedToken = (env.trustToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let suppliedName = (env.clientName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let clientLabel = suppliedName.isEmpty ? "Client" : suppliedName
+
+            // 1) Priority trusted-device verification (skips PIN & failure counter)
+            if !suppliedDeviceId.isEmpty && !suppliedToken.isEmpty &&
+                trustedStore.verify(deviceId: suppliedDeviceId, trustToken: suppliedToken) {
+                peer.isAuthenticated = true
+                peer.clientName = clientLabel
+                server.notifyAuthChanged()
+                if let reqCfg = env.config, reqCfg.codec != hostConfig.codec {
+                    hostConfig.codec = reqCfg.codec
+                    let updated = hostConfig
+                    Task { await capture.updateConfigLive(updated) }
+                }
+                peer.sendControl(ControlEnvelope(
+                    type: "auth_ok",
+                    hostName: Host.current().localizedName ?? "DeskCraft Mac",
+                    ok: true,
+                    trustedPaired: true,
+                    config: hostConfig,
+                    displays: localDisplays
+                ))
+                capture.forceKeyframe()
+                if hostConfig.clipboardSync {
+                    let curClip = clipboard.currentLocalText()
+                    if !curClip.isEmpty && curClip.utf8.count <= 1_048_576 {
+                        peer.sendControl(ControlEnvelope(type: "clipboard_sync", text: curClip))
+                    }
+                }
+                return
+            }
+
             let now = Date()
             if now < authLockoutUntil {
                 let waitSec = max(1, Int(authLockoutUntil.timeIntervalSince(now)))
@@ -279,17 +335,26 @@ final class DeskCraftStore: ObservableObject {
             if Self.constantTimeEqual(supplied, hostPin) {
                 failedAuthAttempts = 0
                 peer.isAuthenticated = true
-                peer.clientName = env.clientName ?? "Client"
+                peer.clientName = clientLabel
                 server.notifyAuthChanged()
                 if let reqCfg = env.config, reqCfg.codec != hostConfig.codec {
                     hostConfig.codec = reqCfg.codec
                     let updated = hostConfig
                     Task { await capture.updateConfigLive(updated) }
                 }
+                var issuedToken: String? = nil
+                var paired: Bool? = nil
+                if (env.trustDevice ?? true) && !suppliedDeviceId.isEmpty {
+                    issuedToken = trustedStore.pair(deviceId: suppliedDeviceId, deviceName: clientLabel)
+                    paired = true
+                    self.trustedDevices = trustedStore.list()
+                }
                 peer.sendControl(ControlEnvelope(
                     type: "auth_ok",
                     hostName: Host.current().localizedName ?? "DeskCraft Mac",
                     ok: true,
+                    trustToken: issuedToken,
+                    trustedPaired: paired,
                     config: hostConfig,
                     displays: localDisplays
                 ))
@@ -306,7 +371,10 @@ final class DeskCraftStore: ObservableObject {
                     authLockoutUntil = now.addingTimeInterval(30)
                     failedAuthAttempts = 0
                 }
-                peer.sendControl(ControlEnvelope(type: "auth_fail", ok: false, message: "访问码不正确，请核对主机上的 6 位 PIN"))
+                let failMsg = (!suppliedToken.isEmpty && supplied.isEmpty)
+                    ? "对方已取消信任，请重新粘贴连接口令"
+                    : "访问码不正确，请核对主机上的 6 位 PIN"
+                peer.sendControl(ControlEnvelope(type: "auth_fail", ok: false, message: failMsg))
                 peer.close()
             }
 
@@ -435,14 +503,121 @@ final class DeskCraftStore: ObservableObject {
         let h = connectHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let p = UInt16(connectPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? DESKCRAFT_DEFAULT_PORT
         let pin = connectPin.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !h.isEmpty, !pin.isEmpty else {
+        var hosts = [h]
+        for alt in connectAltHosts where !hosts.contains(alt) { hosts.append(alt) }
+        let existingPeer = matchingSavedPeer(hosts: hosts, port: p)
+        let existingToken = (existingPeer?.isTrusted == true) ? existingPeer?.trustToken : nil
+        guard !h.isEmpty, (!pin.isEmpty || !(existingToken ?? "").isEmpty) else {
             toast("请填写目标主机地址与 6 位访问码")
             return
         }
-        var hosts = [h]
-        for alt in connectAltHosts where !hosts.contains(alt) { hosts.append(alt) }
-        client.connectAuto(hosts: hosts, port: p, pin: pin, initialConfig: hostConfig)
-        savePeer(name: h, host: h, port: p, pin: pin)
+        client.connectAuto(
+            hosts: hosts,
+            port: p,
+            pin: pin,
+            initialConfig: hostConfig,
+            deviceId: localDeviceId,
+            trustToken: existingToken,
+            trustDevice: true
+        )
+        savePeer(name: existingPeer?.name ?? h, host: h, hosts: hosts, port: p, pin: pin)
+    }
+
+    @discardableResult
+    func connectSavedPeer(_ peer: SavedPeer) -> Bool {
+        let hosts = peer.effectiveHosts
+        guard !hosts.isEmpty else { return false }
+        if peer.isTrusted == true, let tok = peer.trustToken, !tok.isEmpty {
+            client.connectAuto(
+                hosts: hosts,
+                port: peer.port,
+                pin: "",
+                initialConfig: hostConfig,
+                deviceId: localDeviceId,
+                trustToken: tok,
+                trustDevice: true
+            )
+            return true
+        }
+        connectHost = peer.host
+        connectAltHosts = Array(hosts.dropFirst())
+        connectPort = String(peer.port)
+        connectPin = peer.lastPin
+        let pin = peer.lastPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pin.isEmpty else {
+            toast("该设备尚未配对信任，请输入 6 位访问码")
+            return false
+        }
+        connectToPeer()
+        return true
+    }
+
+    func revokeTrustedDevice(_ deviceId: String) {
+        if trustedStore.revoke(deviceId: deviceId) {
+            trustedDevices = trustedStore.list()
+            toast("已取消对该设备的信任")
+        }
+    }
+
+    private func matchingSavedPeer(hosts: [String], port: UInt16) -> SavedPeer? {
+        let lowerSet = Set(hosts.map { $0.lowercased() })
+        return savedPeers.first { p in
+            p.port == port && p.effectiveHosts.contains { lowerSet.contains($0.lowercased()) }
+        }
+    }
+
+    private func handleTrustTokenIssued(hostName: String, token: String) {
+        let hosts = client.attemptedHosts.isEmpty ? [client.connectedHost].filter { !$0.isEmpty } : client.attemptedHosts
+        let port = client.connectedPort
+        let primary = client.connectedHost.isEmpty ? (hosts.first ?? "") : client.connectedHost
+        guard !primary.isEmpty else { return }
+        let cleanName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = cleanName.isEmpty ? primary : cleanName
+        savePeer(
+            name: displayName,
+            host: primary,
+            hosts: hosts,
+            port: port,
+            pin: connectPin.trimmingCharacters(in: .whitespacesAndNewlines),
+            trustToken: token,
+            isTrusted: true
+        )
+        toast("🤝 已记住信任设备「\(displayName)」，下次可免密直连")
+    }
+
+    private func handleAuthConnected(hostName: String) {
+        let hosts = client.attemptedHosts.isEmpty ? [client.connectedHost].filter { !$0.isEmpty } : client.attemptedHosts
+        let port = client.connectedPort
+        let primary = client.connectedHost.isEmpty ? (hosts.first ?? "") : client.connectedHost
+        guard !primary.isEmpty else { return }
+        let cleanName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = matchingSavedPeer(hosts: hosts, port: port) {
+            savePeer(
+                name: cleanName.isEmpty ? existing.name : cleanName,
+                host: primary,
+                hosts: Array(Set(hosts + existing.effectiveHosts)),
+                port: port,
+                pin: existing.lastPin,
+                trustToken: existing.trustToken,
+                isTrusted: existing.isTrusted
+            )
+        }
+    }
+
+    private func handleTrustTokenRejected(host: String, port: UInt16) {
+        let lower = host.lowercased()
+        var changed = false
+        for i in savedPeers.indices {
+            if savedPeers[i].port == port && savedPeers[i].effectiveHosts.contains(where: { $0.lowercased() == lower }) {
+                savedPeers[i].trustToken = nil
+                savedPeers[i].isTrusted = false
+                changed = true
+            }
+        }
+        if changed {
+            persistSavedPeers()
+        }
+        toast("⚠️ 对方已取消信任，请重新粘贴连接口令")
     }
 
     nonisolated static func sanitizePeer(_ peer: SavedPeer) -> SavedPeer? {
@@ -461,7 +636,26 @@ final class DeskCraftStore: ObservableObject {
                   cleanName.contains(":\(cleanPort)") || cleanName.contains("/") {
             cleanName = nameParsed.host
         }
-        return SavedPeer(id: peer.id, name: cleanName, host: cleanHost, port: cleanPort, lastPin: cleanPin)
+        var cleanHosts: [String] = [cleanHost]
+        for h in (peer.hosts ?? []) {
+            let hp = ConnectionStringParser.parse(h)?.host ?? h
+            let ch = hp.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ch.isEmpty && !cleanHosts.contains(ch) {
+                cleanHosts.append(ch)
+            }
+        }
+        let cleanTok = peer.trustToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTrust = (peer.isTrusted == true) && (cleanTok?.isEmpty == false)
+        return SavedPeer(
+            id: peer.id,
+            name: cleanName,
+            host: cleanHost,
+            hosts: cleanHosts,
+            port: cleanPort,
+            lastPin: cleanPin,
+            trustToken: hasTrust ? cleanTok : nil,
+            isTrusted: hasTrust ? true : nil
+        )
     }
 
     nonisolated static func sanitizePeers(_ peers: [SavedPeer]) -> [SavedPeer] {
@@ -487,12 +681,50 @@ final class DeskCraftStore: ObservableObject {
         }
     }
 
-    private func savePeer(name: String, host: String, port: UInt16, pin: String) {
-        guard let clean = Self.sanitizePeer(SavedPeer(name: name, host: host, port: port, lastPin: pin)) else { return }
-        if let idx = savedPeers.firstIndex(where: { $0.host.caseInsensitiveCompare(clean.host) == .orderedSame && $0.port == clean.port }) {
-            savedPeers[idx].lastPin = clean.lastPin
+    private func persistSavedPeers() {
+        if let data = try? JSONEncoder().encode(savedPeers) {
+            UserDefaults.standard.set(data, forKey: "deskcraft.savedPeers")
+        }
+    }
+
+    private func savePeer(
+        name: String,
+        host: String,
+        hosts: [String]? = nil,
+        port: UInt16,
+        pin: String,
+        trustToken: String? = nil,
+        isTrusted: Bool? = nil
+    ) {
+        let candidate = SavedPeer(
+            name: name,
+            host: host,
+            hosts: hosts,
+            port: port,
+            lastPin: pin,
+            trustToken: trustToken,
+            isTrusted: isTrusted
+        )
+        guard let clean = Self.sanitizePeer(candidate) else { return }
+        let lowerHosts = Set(clean.effectiveHosts.map { $0.lowercased() })
+        if let idx = savedPeers.firstIndex(where: {
+            $0.port == clean.port && $0.effectiveHosts.contains { lowerHosts.contains($0.lowercased()) }
+        }) {
+            if !clean.lastPin.isEmpty {
+                savedPeers[idx].lastPin = clean.lastPin
+            }
+            savedPeers[idx].host = clean.host
+            var mergedHosts = clean.effectiveHosts
+            for oldH in savedPeers[idx].effectiveHosts where !mergedHosts.contains(oldH) {
+                mergedHosts.append(oldH)
+            }
+            savedPeers[idx].hosts = mergedHosts
             if clean.name != clean.host || savedPeers[idx].name.contains("://") {
                 savedPeers[idx].name = clean.name
+            }
+            if let tok = clean.trustToken, !tok.isEmpty {
+                savedPeers[idx].trustToken = tok
+                savedPeers[idx].isTrusted = true
             }
             let updated = savedPeers.remove(at: idx)
             savedPeers.insert(updated, at: 0)
@@ -500,16 +732,12 @@ final class DeskCraftStore: ObservableObject {
             savedPeers.insert(clean, at: 0)
         }
         savedPeers = Self.sanitizePeers(savedPeers)
-        if let data = try? JSONEncoder().encode(savedPeers) {
-            UserDefaults.standard.set(data, forKey: "deskcraft.savedPeers")
-        }
+        persistSavedPeers()
     }
 
     func removeSavedPeer(_ id: UUID) {
         savedPeers.removeAll { $0.id == id }
-        if let data = try? JSONEncoder().encode(savedPeers) {
-            UserDefaults.standard.set(data, forKey: "deskcraft.savedPeers")
-        }
+        persistSavedPeers()
     }
 
     func copyToPasteboard(_ text: String, label: String) {
@@ -1201,21 +1429,34 @@ struct DeskCraftRootView: View {
                     } else {
                         VStack(spacing: 8) {
                             ForEach(store.savedPeers) { peer in
+                                let isPaired = (peer.isTrusted == true) && !(peer.trustToken ?? "").isEmpty
                                 HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(peer.name)
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundColor(.white)
-                                        Text("\(peer.host):\(String(peer.port))")
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(peer.name)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            if isPaired {
+                                                Text("免密直连")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundColor(Color(red: 0.20, green: 0.85, blue: 0.52))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.16))
+                                                    .overlay(Capsule().stroke(Color.green.opacity(0.35), lineWidth: 1))
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+                                        Text("\(peer.effectiveHosts.joined(separator: " · ")):\(String(peer.port))")
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundColor(.white.opacity(0.5))
+                                            .lineLimit(1)
                                     }
                                     Spacer()
-                                    Button("连接") {
-                                        store.connectHost = peer.host
-                                        store.connectPort = String(peer.port)
-                                        store.connectPin = peer.lastPin
-                                        store.connectToPeer()
+                                    Button(isPaired ? "免密直连" : "连接") {
+                                        if !store.connectSavedPeer(peer) {
+                                            showManualInput = true
+                                        }
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(accent)
@@ -1529,7 +1770,42 @@ struct DeskCraftRootView: View {
                         }
                     }
 
-                    // 3. 网络与代理（连不上？点此诊断）
+                    // 4. 已信任的电脑
+                    card(title: "已信任的电脑 (\(store.trustedDevices.count))", icon: "checkmark.shield") {
+                        if store.trustedDevices.isEmpty {
+                            Text("暂无已信任的设备。对方首次输入 6 位访问码连入本机后会自动配对，之后可免口令直连；你随时可以在这里一键撤销。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.5))
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            VStack(spacing: 8) {
+                                ForEach(store.trustedDevices) { dev in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(dev.deviceName)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            Text("配对于 \(Self.formatPairedTime(dev.pairedAt)) · ID \(String(dev.deviceId.prefix(8)))")
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.48))
+                                        }
+                                        Spacer()
+                                        Button("取消信任") {
+                                            store.revokeTrustedDevice(dev.deviceId)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.red)
+                                        .controlSize(.small)
+                                    }
+                                    .padding(10)
+                                    .background(bgInput)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. 网络与代理（连不上？点此诊断）
                     card(title: "网络与代理（连不上？点此诊断）", icon: "network") {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(alignment: .center, spacing: 8) {
@@ -1631,6 +1907,13 @@ struct DeskCraftRootView: View {
         .background(bgCanvas)
         .frame(width: 540, height: 590)
         .preferredColorScheme(.dark)
+    }
+
+    private static func formatPairedTime(_ unixSec: UInt64) -> String {
+        let dt = Date(timeIntervalSince1970: TimeInterval(unixSec))
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        return fmt.string(from: dt)
     }
 
     @ViewBuilder
@@ -2034,6 +2317,25 @@ enum DeskCraftEntry {
             fputs("FAIL: RemoteInputInjector modifier sync\n", stderr); exit(1)
         }
 
-        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, peer_sanitize=ok, clash_merge=ok, launch_plist=ok, modifier_sync=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
+        // 10. TrustedDeviceStore pair, verify, disk hash-only check, and revoke (isolated temp dir!)
+        let tmpTrustFile = tmpDir.appendingPathComponent("trusted_devices.json")
+        let tStore = TrustedDeviceStore(storageURL: tmpTrustFile)
+        let issuedTok = tStore.pair(deviceId: "test-dev-mac", deviceName: "Test MacBook")
+        let diskRaw = (try? String(contentsOf: tmpTrustFile, encoding: .utf8)) ?? ""
+        let tStoreReloaded = TrustedDeviceStore(storageURL: tmpTrustFile)
+        guard issuedTok.count == 64
+                && tStore.verify(deviceId: "test-dev-mac", trustToken: issuedTok)
+                && !tStore.verify(deviceId: "test-dev-mac", trustToken: "wrong")
+                && !diskRaw.contains(issuedTok)
+                && diskRaw.contains(TrustedDeviceStore.sha256Hex(issuedTok))
+                && tStoreReloaded.verify(deviceId: "test-dev-mac", trustToken: issuedTok)
+                && tStoreReloaded.list().count == 1
+                && tStoreReloaded.revoke(deviceId: "test-dev-mac")
+                && !tStoreReloaded.verify(deviceId: "test-dev-mac", trustToken: issuedTok)
+                && tStoreReloaded.list().isEmpty else {
+            fputs("FAIL: TrustedDeviceStore pair/verify/revoke\n", stderr); exit(1)
+        }
+
+        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, peer_sanitize=ok, clash_merge=ok, launch_plist=ok, modifier_sync=ok, trust_pair=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
     }
 }

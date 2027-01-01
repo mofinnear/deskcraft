@@ -5,6 +5,7 @@ mod clash_fix;
 mod h264_enc;
 mod mcp;
 mod protocol;
+mod trust;
 #[cfg(target_os = "windows")]
 mod win_gui;
 
@@ -41,6 +42,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, RwLock};
+use trust::TrustStore;
 use xcap::Monitor;
 
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -192,6 +194,12 @@ struct PinRefreshResponse {
     pin: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeTrustedRequest {
+    device_id: String,
+}
+
 type FocusCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct SharedState {
@@ -212,6 +220,7 @@ struct SharedState {
     auth_guard: Mutex<(u32, Option<Instant>)>,
     last_clipboard_norm: Mutex<String>,
     focus_callback: Mutex<Option<FocusCallback>>,
+    trust_store: TrustStore,
 }
 
 impl SharedState {
@@ -921,6 +930,33 @@ async fn local_pin_refresh_handler(
     Json(PinRefreshResponse { pin: new_pin }).into_response()
 }
 
+async fn local_trusted_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    Json(state.trust_store.list()).into_response()
+}
+
+async fn local_trusted_revoke_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+    Json(req): Json<RevokeTrustedRequest>,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    let revoked = state.trust_store.revoke(&req.device_id);
+    Json(serde_json::json!({
+        "ok": true,
+        "revoked": revoked,
+        "deviceId": req.device_id,
+    }))
+    .into_response()
+}
+
 async fn local_config_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<SharedState>>,
@@ -974,6 +1010,58 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                             if authed {
                                 continue;
                             }
+                            let device_id = env.device_id.as_deref().map(str::trim).unwrap_or("").to_string();
+                            let supplied_token = env.trust_token.as_deref().map(str::trim).unwrap_or("").to_string();
+                            let client_name = env
+                                .client_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Client")
+                                .to_string();
+
+                            // 1) Priority trusted-device passwordless verification (skips PIN & failure counter)
+                            if !device_id.is_empty()
+                                && !supplied_token.is_empty()
+                                && state.trust_store.verify(&device_id, &supplied_token)
+                            {
+                                authed = true;
+                                state.active_clients.fetch_add(1, Ordering::Relaxed);
+                                let cfg = state.config.read().await.clone();
+                                let displays = state.displays.read().await.clone();
+                                let reply = ControlEnvelope {
+                                    msg_type: "auth_ok".into(),
+                                    host_name: Some(state.host_name.clone()),
+                                    ok: Some(true),
+                                    trusted_paired: Some(true),
+                                    config: Some(cfg.clone()),
+                                    displays: Some(displays),
+                                    ..Default::default()
+                                };
+                                if let Ok(j) = serde_json::to_string(&reply) {
+                                    if !matches!(
+                                        tokio::time::timeout(Duration::from_secs(10), sender.send(Message::Text(j))).await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                state.force_keyframe.store(true, Ordering::Relaxed);
+                                if let Some(cached_kf) = state.last_keyframe.read().await.clone() {
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            sender.send(Message::Binary((*cached_kf).clone())),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
                             let locked_remaining = {
                                 let guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.1.and_then(|until| until.checked_duration_since(Instant::now()))
@@ -991,8 +1079,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 break;
                             }
                             let pin = env.pin.unwrap_or_default();
+                            let pin_trimmed = pin.trim();
                             let expected_pin = state.pin.read().await.clone();
-                            if constant_time_eq(pin.trim(), &expected_pin) {
+                            if constant_time_eq(pin_trimmed, &expected_pin) {
                                 {
                                     let mut guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.0 = 0;
@@ -1000,12 +1089,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 }
                                 authed = true;
                                 state.active_clients.fetch_add(1, Ordering::Relaxed);
+                                let mut issued_token: Option<String> = None;
+                                let mut trusted_paired: Option<bool> = None;
+                                if env.trust_device.unwrap_or(true) && !device_id.is_empty() {
+                                    if let Ok(tok) = state.trust_store.pair(&device_id, &client_name) {
+                                        issued_token = Some(tok);
+                                        trusted_paired = Some(true);
+                                    }
+                                }
                                 let cfg = state.config.read().await.clone();
                                 let displays = state.displays.read().await.clone();
                                 let reply = ControlEnvelope {
                                     msg_type: "auth_ok".into(),
                                     host_name: Some(state.host_name.clone()),
                                     ok: Some(true),
+                                    trust_token: issued_token,
+                                    trusted_paired,
                                     config: Some(cfg.clone()),
                                     displays: Some(displays),
                                     ..Default::default()
@@ -1040,10 +1139,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                         guard.0 = 0;
                                     }
                                 }
+                                let fail_msg = if !supplied_token.is_empty() && pin_trimmed.is_empty() {
+                                    "对方已取消信任，请重新粘贴连接口令"
+                                } else {
+                                    "访问码不正确，请核对主机 PIN"
+                                };
                                 let reply = ControlEnvelope {
                                     msg_type: "auth_fail".into(),
                                     ok: Some(false),
-                                    message: Some("访问码不正确，请核对主机 PIN".into()),
+                                    message: Some(fail_msg.into()),
                                     ..Default::default()
                                 };
                                 if let Ok(j) = serde_json::to_string(&reply) {
@@ -1322,6 +1426,7 @@ fn main() {
         auth_guard: Mutex::new((0, None)),
         last_clipboard_norm: Mutex::new(String::new()),
         focus_callback: Mutex::new(None),
+        trust_store: TrustStore::load_default(),
     });
 
     // Spawn HTTP + WebSocket server immediately on the already-bound listener!
@@ -1333,6 +1438,8 @@ fn main() {
         .route("/api/local-pin/refresh", post(local_pin_refresh_handler))
         .route("/api/local-config", post(local_config_handler))
         .route("/api/local-fix-clash", post(local_fix_clash_handler))
+        .route("/api/local-trusted", get(local_trusted_handler))
+        .route("/api/local-trusted/revoke", post(local_trusted_revoke_handler))
         .route("/ws", get(ws_handler))
         .with_state(state.clone());
 
@@ -1676,6 +1783,7 @@ mod addr_tests {
                 triggered_clone.store(true, Ordering::SeqCst);
                 true
             }))),
+            trust_store: TrustStore::load_at(None),
         });
 
         let remote_addr: SocketAddr = "192.168.1.50:55555".parse().unwrap();
@@ -1691,5 +1799,60 @@ mod addr_tests {
             .into_response();
         assert_eq!(local_resp.status(), StatusCode::OK);
         assert!(triggered.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_local_trusted_handlers_loopback_and_revoke() {
+        let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(1);
+        let (ctrl_tx, _) = broadcast::channel::<String>(1);
+        let (input_tx, _input_rx) = std_mpsc::channel::<InputCommand>();
+        let (clip_tx, _clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(1);
+
+        let store = TrustStore::load_at(None);
+        let tok = store.pair("dev-01", "Studio Mac").unwrap();
+        assert!(store.verify("dev-01", &tok));
+
+        let state = Arc::new(SharedState {
+            pin: RwLock::new("123456".into()),
+            port: 17900,
+            host_name: "test-host".into(),
+            config: RwLock::new(StreamQualityConfig::default()),
+            displays: RwLock::new(Vec::new()),
+            monitor_rects: RwLock::new(Vec::new()),
+            video_tx,
+            ctrl_tx,
+            input_tx,
+            clip_tx,
+            active_clients: AtomicUsize::new(0),
+            force_keyframe: AtomicBool::new(false),
+            last_keyframe: RwLock::new(None),
+            clipboard_sync_enabled: AtomicBool::new(true),
+            auth_guard: Mutex::new((0, None)),
+            last_clipboard_norm: Mutex::new(String::new()),
+            focus_callback: Mutex::new(None),
+            trust_store: store,
+        });
+
+        let remote_addr: SocketAddr = "10.0.0.5:44444".parse().unwrap();
+        let remote_list = local_trusted_handler(ConnectInfo(remote_addr), State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(remote_list.status(), StatusCode::FORBIDDEN);
+
+        let local_addr: SocketAddr = "127.0.0.1:44444".parse().unwrap();
+        let local_list = local_trusted_handler(ConnectInfo(local_addr), State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(local_list.status(), StatusCode::OK);
+
+        let revoke_resp = local_trusted_revoke_handler(
+            ConnectInfo(local_addr),
+            State(state.clone()),
+            Json(RevokeTrustedRequest { device_id: "dev-01".into() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(revoke_resp.status(), StatusCode::OK);
+        assert!(!state.trust_store.verify("dev-01", &tok));
     }
 }

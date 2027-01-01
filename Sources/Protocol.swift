@@ -1,6 +1,6 @@
 import Foundation
 
-let DESKCRAFT_VERSION = "1.4.1"
+let DESKCRAFT_VERSION = "1.5.0"
 let DESKCRAFT_DEFAULT_PORT: UInt16 = 17900
 let DESKCRAFT_FRAME_MAGIC: UInt8 = 0xDC
 
@@ -157,6 +157,10 @@ struct ControlEnvelope: Codable {
     var hostName: String?
     var ok: Bool?
     var message: String?
+    var deviceId: String?
+    var trustToken: String?
+    var trustDevice: Bool?
+    var trustedPaired: Bool?
 
     // Stream config & displays
     var config: StreamQualityConfig?
@@ -190,14 +194,40 @@ struct ControlEnvelope: Codable {
     var mbps: Double?
 }
 
+// MARK: - Trusted Device Pairing
+
+struct TrustedDeviceRecord: Codable, Identifiable, Equatable {
+    var deviceId: String
+    var deviceName: String
+    var tokenHash: String
+    var pairedAt: UInt64
+    var id: String { deviceId }
+}
+
 // MARK: - Saved & Discovered Peers
 
 struct SavedPeer: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var name: String
     var host: String
+    var hosts: [String]? = nil
     var port: UInt16
     var lastPin: String
+    var trustToken: String? = nil
+    var isTrusted: Bool? = nil
+
+    var effectiveHosts: [String] {
+        var list: [String] = []
+        let primary = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primary.isEmpty { list.append(primary) }
+        for h in (hosts ?? []) {
+            let clean = h.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !list.contains(clean) {
+                list.append(clean)
+            }
+        }
+        return list
+    }
 }
 
 struct DiscoveredPeer: Identifiable, Equatable {

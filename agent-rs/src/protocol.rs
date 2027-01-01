@@ -111,6 +111,14 @@ pub struct ControlEnvelope {
     pub ok: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_device: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_paired: Option<bool>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<StreamQualityConfig>,
@@ -151,6 +159,23 @@ pub struct ControlEnvelope {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedDeviceRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub token_hash: String,
+    pub paired_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedDeviceSummary {
+    pub device_id: String,
+    pub device_name: String,
+    pub paired_at: u64,
 }
 
 /// Encodes a binary video frame matching DeskCraft macOS & WebClient wire format:
