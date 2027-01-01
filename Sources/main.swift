@@ -1232,6 +1232,32 @@ enum DeskCraftEntry {
             runSelfTest()
             return
         }
+        if let idx = args.firstIndex(of: "--probe-ws"), idx + 2 < args.count {
+            let host = args[idx + 1]
+            let port = UInt16(args[idx + 2]) ?? DESKCRAFT_DEFAULT_PORT
+            let sema = DispatchSemaphore(value: 0)
+            var resultMsg = "TIMEOUT"
+            var exitCode: Int32 = 1
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 4
+            let url = URL(string: "ws://\(host):\(port)/ws")!
+            let task = URLSession(configuration: cfg).webSocketTask(with: url)
+            task.resume()
+            task.send(.string("{\"type\":\"ping\",\"ts\":1}")) { err in
+                if let err {
+                    resultMsg = "SEND_ERR: \(err.localizedDescription)"
+                    sema.signal()
+                } else {
+                    resultMsg = "WS_HANDSHAKE_OK (no ATS block)"
+                    exitCode = 0
+                    sema.signal()
+                }
+            }
+            _ = sema.wait(timeout: .now() + 5)
+            task.cancel(with: .normalClosure, reason: nil)
+            print("PROBE \(host):\(port) -> \(resultMsg)")
+            exit(exitCode)
+        }
         DeskCraftApp.main()
     }
 

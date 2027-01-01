@@ -92,8 +92,6 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <dict>
     <key>NSAllowsArbitraryLoads</key>
     <true/>
-    <key>NSAllowsLocalNetworking</key>
-    <true/>
   </dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DeskCraft uses the local network to discover and stream desktops between nearby devices.</string>
