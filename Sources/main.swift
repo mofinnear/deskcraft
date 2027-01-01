@@ -1719,7 +1719,6 @@ struct DeskCraftRootView: View {
                     client.sendControl(ControlEnvelope(type: "input_key", keyCode: keyCode, key: keyStr, code: jsCode, isDown: down, shift: s, ctrl: c, alt: a, meta: m))
                 }
             )
-            .ignoresSafeArea()
 
             // Floating Darkroom Telemetry & Live Control Bar
             HStack(spacing: 10) {
