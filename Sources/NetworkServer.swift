@@ -47,6 +47,412 @@ struct LocalNetworkAddresses {
     }
 }
 
+// MARK: - Clash Verge Rev Safe Auto-Configuration (Backup + Idempotent YAML Merge)
+
+enum ClashVergeFixer {
+    static let routeExcludeCIDRs = [
+        "100.64.0.0/10",
+        "192.168.0.0/16",
+        "10.0.0.0/8",
+    ]
+
+    static let prependRules = [
+        "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "PROCESS-NAME,DeskCraft,DIRECT",
+        "PROCESS-NAME,deskcraft-agent.exe,DIRECT",
+        "PROCESS-NAME,DropCraft,DIRECT",
+        "PROCESS-NAME,dropcraft-agent.exe,DIRECT",
+    ]
+
+    struct ApplyResult {
+        var ok: Bool
+        var status: String
+        var detectedProxy: String
+        var installed: Bool
+        var changed: Bool
+        var alreadyConfigured: Bool
+        var mergePath: String
+        var backupPath: String?
+        var addedRouteExclude: [String]
+        var addedPrependRules: [String]
+        var message: String
+    }
+
+    struct MergeOutcome {
+        var merged: String
+        var addedRouteExclude: [String]
+        var addedPrependRules: [String]
+    }
+
+    private static func appSupportDir() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    }
+
+    static func clashVergeBaseDir() -> URL? {
+        appSupportDir()?.appendingPathComponent("io.github.clash-verge-rev.clash-verge-rev", isDirectory: true)
+    }
+
+    static func detectInstalledProxy() -> String {
+        guard let appSup = appSupportDir() else { return "unknown_or_none" }
+        let candidates: [(String, [String])] = [
+            ("Clash Verge Rev", ["io.github.clash-verge-rev.clash-verge-rev"]),
+            ("Mihomo Party", ["mihomo-party"]),
+            ("FlClash", ["FlClash", "com.follow.clash"]),
+            ("Clash Nyanpasu", ["clash-nyanpasu", "moe.elaina.clash-nyanpasu"]),
+        ]
+        for (name, folders) in candidates {
+            for folder in folders {
+                let p = appSup.appendingPathComponent(folder, isDirectory: true)
+                if FileManager.default.fileExists(atPath: p.path) {
+                    return name
+                }
+            }
+        }
+        return "unknown_or_none"
+    }
+
+    static func applyBypass(targetOverride: URL? = nil, dryRun: Bool = false) -> ApplyResult {
+        let detectedProxy: String
+        let mergeURL: URL
+
+        if let override = targetOverride {
+            detectedProxy = "Clash Verge Rev"
+            mergeURL = override
+        } else {
+            detectedProxy = detectInstalledProxy()
+            guard let base = clashVergeBaseDir() else {
+                return ApplyResult(
+                    ok: false, status: "error", detectedProxy: detectedProxy, installed: false,
+                    changed: false, alreadyConfigured: false, mergePath: "", backupPath: nil,
+                    addedRouteExclude: [], addedPrependRules: [],
+                    message: "无法定位 Application Support 目录，请使用「复制规则」手动配置"
+                )
+            }
+            if !FileManager.default.fileExists(atPath: base.path) {
+                let expected = base.appendingPathComponent("profiles/Merge.yaml").path
+                let msg = detectedProxy == "unknown_or_none"
+                    ? "未检测到 Clash Verge Rev 安装目录，请点「复制规则」手动粘贴到您的代理软件"
+                    : "检测到 \(detectedProxy)（非 Clash Verge Rev），请点「复制规则」手动粘贴直连规则"
+                return ApplyResult(
+                    ok: true, status: "not_installed", detectedProxy: detectedProxy, installed: false,
+                    changed: false, alreadyConfigured: false, mergePath: expected, backupPath: nil,
+                    addedRouteExclude: [], addedPrependRules: [], message: msg
+                )
+            }
+            mergeURL = base.appendingPathComponent("profiles/Merge.yaml")
+        }
+
+        let fm = FileManager.default
+        let mergeExists = fm.fileExists(atPath: mergeURL.path)
+        let original: String
+        if mergeExists {
+            do {
+                original = try String(contentsOf: mergeURL, encoding: .utf8)
+            } catch {
+                return ApplyResult(
+                    ok: false, status: "error", detectedProxy: detectedProxy, installed: true,
+                    changed: false, alreadyConfigured: false, mergePath: mergeURL.path, backupPath: nil,
+                    addedRouteExclude: [], addedPrependRules: [],
+                    message: "读取 Merge.yaml 失败：\(error.localizedDescription)"
+                )
+            }
+        } else {
+            original = ""
+        }
+
+        let outcome = mergeYAML(original)
+        let hasChanges = !outcome.addedRouteExclude.isEmpty || !outcome.addedPrependRules.isEmpty || !mergeExists
+        if !hasChanges {
+            return ApplyResult(
+                ok: true, status: "already_configured", detectedProxy: detectedProxy, installed: true,
+                changed: false, alreadyConfigured: true, mergePath: mergeURL.path, backupPath: nil,
+                addedRouteExclude: [], addedPrependRules: [],
+                message: "Merge.yaml 已包含全部 DeskCraft/DropCraft 直连规则（无需重复修改）；若仍走代理请在 Clash Verge 重载配置或重开 TUN"
+            )
+        }
+
+        if dryRun {
+            return ApplyResult(
+                ok: true, status: "dry_run", detectedProxy: detectedProxy, installed: true,
+                changed: true, alreadyConfigured: false, mergePath: mergeURL.path, backupPath: nil,
+                addedRouteExclude: outcome.addedRouteExclude, addedPrependRules: outcome.addedPrependRules,
+                message: "[Dry-Run] 将向 \(mergeURL.path) 合并缺失直连规则"
+            )
+        }
+
+        do {
+            try fm.createDirectory(at: mergeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var backupPath: String? = nil
+            if mergeExists {
+                let ts = Int(Date().timeIntervalSince1970)
+                let bakURL = mergeURL.deletingLastPathComponent()
+                    .appendingPathComponent("\(mergeURL.lastPathComponent).deskcraft-bak-\(ts)")
+                if fm.fileExists(atPath: bakURL.path) {
+                    try fm.removeItem(at: bakURL)
+                }
+                try fm.copyItem(at: mergeURL, to: bakURL)
+                backupPath = bakURL.path
+            }
+            try outcome.merged.write(to: mergeURL, atomically: true, encoding: .utf8)
+            let msg: String
+            if let bak = backupPath {
+                let bakName = URL(fileURLWithPath: bak).lastPathComponent
+                msg = "已自动写入 Merge.yaml（原配置已备份为 \(bakName)）。请在 Clash Verge 重新启用/重载全局扩展配置或重启 TUN 生效。"
+            } else {
+                msg = "已创建 Merge.yaml 并写入直连规则。请在 Clash Verge 重载配置或重启 TUN 生效。"
+            }
+            return ApplyResult(
+                ok: true, status: "applied", detectedProxy: detectedProxy, installed: true,
+                changed: true, alreadyConfigured: false, mergePath: mergeURL.path, backupPath: backupPath,
+                addedRouteExclude: outcome.addedRouteExclude, addedPrependRules: outcome.addedPrependRules,
+                message: msg
+            )
+        } catch {
+            return ApplyResult(
+                ok: false, status: "error", detectedProxy: detectedProxy, installed: true,
+                changed: false, alreadyConfigured: false, mergePath: mergeURL.path, backupPath: nil,
+                addedRouteExclude: [], addedPrependRules: [],
+                message: "写入 Merge.yaml 失败：\(error.localizedDescription)"
+            )
+        }
+    }
+
+    private static func leadingSpaces(_ s: String) -> Int {
+        s.prefix { $0 == " " }.count
+    }
+
+    private static func stripComment(_ s: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        let chars = Array(s)
+        for i in 0..<chars.count {
+            let c = chars[i]
+            if c == "'" && !inDouble {
+                inSingle.toggle()
+            } else if c == "\"" && !inSingle {
+                inDouble.toggle()
+            } else if c == "#" && !inSingle && !inDouble {
+                if i == 0 || chars[i - 1].isWhitespace {
+                    return String(chars[0..<i])
+                }
+            }
+        }
+        return s
+    }
+
+    private static func splitKeyValue(_ line: String) -> (String, String)? {
+        let trimmed = line.drop { $0 == " " || $0 == "\t" }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("-") else { return nil }
+        guard let colon = trimmed.firstIndex(of: ":") else { return nil }
+        let key = trimmed[..<colon].trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return nil }
+        let rest = String(trimmed[trimmed.index(after: colon)...])
+        if let first = rest.first, first != " ", first != "\t", first != "#" {
+            return nil
+        }
+        return (key, stripComment(rest).trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func normalizeScalar(_ raw: String) -> String {
+        let noComment = stripComment(raw).trimmingCharacters(in: .whitespaces)
+        let stripped = noComment.hasPrefix("-")
+            ? String(noComment.dropFirst()).trimmingCharacters(in: .whitespaces)
+            : noComment
+        if (stripped.hasPrefix("'") && stripped.hasSuffix("'") && stripped.count >= 2)
+            || (stripped.hasPrefix("\"") && stripped.hasSuffix("\"") && stripped.count >= 2) {
+            return String(stripped.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        return stripped
+    }
+
+    private static func parseInlineList(_ val: String) -> [String]? {
+        let t = val.trimmingCharacters(in: .whitespaces)
+        guard t.hasPrefix("["), t.hasSuffix("]") else { return nil }
+        let inner = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        if inner.isEmpty { return [] }
+        var out: [String] = []
+        var cur = ""
+        var inS = false
+        var inD = false
+        for ch in inner {
+            if ch == "'" && !inD {
+                inS.toggle(); cur.append(ch)
+            } else if ch == "\"" && !inS {
+                inD.toggle(); cur.append(ch)
+            } else if ch == "," && !inS && !inD {
+                let s = normalizeScalar(cur)
+                if !s.isEmpty { out.append(s) }
+                cur = ""
+            } else {
+                cur.append(ch)
+            }
+        }
+        let last = normalizeScalar(cur)
+        if !last.isEmpty { out.append(last) }
+        return out
+    }
+
+    private static func findKeyLine(_ lines: [String], start: Int, end: Int, key: String, exactIndent: Int?) -> Int? {
+        guard start < end else { return nil }
+        for i in start..<end {
+            if let req = exactIndent, leadingSpaces(lines[i]) != req { continue }
+            if let (k, _) = splitKeyValue(lines[i]), k == key { return i }
+        }
+        return nil
+    }
+
+    private static func mappingBlockBounds(_ lines: [String], keyIdx: Int, keyIndent: Int) -> (Int, Int) {
+        var end = lines.count
+        var lastContent = keyIdx
+        if keyIdx + 1 < lines.count {
+            for i in (keyIdx + 1)..<lines.count {
+                let t = lines[i].trimmingCharacters(in: .whitespaces)
+                if t.isEmpty || t.hasPrefix("#") { continue }
+                if leadingSpaces(lines[i]) <= keyIndent {
+                    end = i
+                    break
+                }
+                lastContent = i
+            }
+        }
+        return (end, lastContent)
+    }
+
+    private static func sequenceBlockBounds(_ lines: [String], keyIdx: Int, keyIndent: Int) -> (Int, Int) {
+        var end = lines.count
+        var lastContent = keyIdx
+        if keyIdx + 1 < lines.count {
+            for i in (keyIdx + 1)..<lines.count {
+                let t = lines[i].trimmingCharacters(in: .whitespaces)
+                if t.isEmpty || t.hasPrefix("#") { continue }
+                let ind = leadingSpaces(lines[i])
+                let isSeqItem = t == "-" || t.hasPrefix("- ") || t.hasPrefix("-\t")
+                if ind < keyIndent || (ind == keyIndent && !isSeqItem) {
+                    end = i
+                    break
+                }
+                lastContent = i
+            }
+        }
+        return (end, lastContent)
+    }
+
+    private static func ensureSequenceItems(_ lines: inout [String], keyIdx: Int, keyIndent: Int, required: [String]) -> [String] {
+        let kv = splitKeyValue(lines[keyIdx])
+        let val = kv?.1 ?? ""
+        let keyName = kv?.0 ?? ""
+        let defaultItemIndent = String(repeating: " ", count: keyIndent + 2)
+
+        if let inlineItems = parseInlineList(val) {
+            lines[keyIdx] = "\(String(repeating: " ", count: keyIndent))\(keyName):"
+            var expanded = inlineItems.map { "\(defaultItemIndent)- \($0)" }
+            var added: [String] = []
+            for req in required where !inlineItems.contains(req) {
+                expanded.append("\(defaultItemIndent)- \(req)")
+                added.append(req)
+            }
+            lines.insert(contentsOf: expanded, at: keyIdx + 1)
+            return added
+        }
+
+        if val == "null" || val == "~" || val == "{}" {
+            lines[keyIdx] = "\(String(repeating: " ", count: keyIndent))\(keyName):"
+        }
+
+        let (blockEnd, lastContent) = sequenceBlockBounds(lines, keyIdx: keyIdx, keyIndent: keyIndent)
+        var existing: [String] = []
+        var itemIndent: String? = nil
+        if keyIdx + 1 < blockEnd {
+            for line in lines[(keyIdx + 1)..<blockEnd] {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t == "-" || t.hasPrefix("- ") || t.hasPrefix("-\t") {
+                    if itemIndent == nil {
+                        itemIndent = String(repeating: " ", count: leadingSpaces(line))
+                    }
+                    existing.append(normalizeScalar(t))
+                }
+            }
+        }
+
+        let indentStr = itemIndent ?? defaultItemIndent
+        var added: [String] = []
+        var toInsert: [String] = []
+        for req in required where !existing.contains(req) {
+            toInsert.append("\(indentStr)- \(req)")
+            added.append(req)
+        }
+        lines.insert(contentsOf: toInsert, at: lastContent + 1)
+        return added
+    }
+
+    static func mergeYAML(_ input: String) -> MergeOutcome {
+        let lineEnding = input.contains("\r\n") ? "\r\n" : "\n"
+        let hadTrailingNL = input.hasSuffix("\n")
+        var lines: [String] = input.isEmpty ? [] : input.split(separator: "\n", omittingEmptySubsequences: false).map {
+            let s = String($0)
+            return s.hasSuffix("\r") ? String(s.dropLast()) : s
+        }
+        if hadTrailingNL, lines.last?.isEmpty == true {
+            lines.removeLast()
+        }
+
+        let addedRouteExclude: [String]
+        if let tunIdx = findKeyLine(lines, start: 0, end: lines.count, key: "tun", exactIndent: 0) {
+            let tunVal = splitKeyValue(lines[tunIdx])?.1 ?? ""
+            if tunVal == "{}" || tunVal == "null" || tunVal == "~" {
+                lines[tunIdx] = "tun:"
+                lines.insert("  route-exclude-address:", at: tunIdx + 1)
+                addedRouteExclude = ensureSequenceItems(&lines, keyIdx: tunIdx + 1, keyIndent: 2, required: routeExcludeCIDRs)
+            } else {
+                let (tunEnd, tunLast) = mappingBlockBounds(lines, keyIdx: tunIdx, keyIndent: 0)
+                if let reaIdx = findKeyLine(lines, start: tunIdx + 1, end: tunEnd, key: "route-exclude-address", exactIndent: nil) {
+                    let reaInd = leadingSpaces(lines[reaIdx])
+                    addedRouteExclude = ensureSequenceItems(&lines, keyIdx: reaIdx, keyIndent: reaInd, required: routeExcludeCIDRs)
+                } else {
+                    var childInd = 2
+                    if tunIdx + 1 < tunEnd {
+                        for l in lines[(tunIdx + 1)..<tunEnd] {
+                            let t = l.trimmingCharacters(in: .whitespaces)
+                            if !t.isEmpty && !t.hasPrefix("#") {
+                                childInd = leadingSpaces(l)
+                                break
+                            }
+                        }
+                    }
+                    let insertAt = tunLast + 1
+                    lines.insert("\(String(repeating: " ", count: childInd))route-exclude-address:", at: insertAt)
+                    addedRouteExclude = ensureSequenceItems(&lines, keyIdx: insertAt, keyIndent: childInd, required: routeExcludeCIDRs)
+                }
+            }
+        } else {
+            if let last = lines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.append("")
+            }
+            let tunIdx = lines.count
+            lines.append("tun:")
+            lines.append("  route-exclude-address:")
+            addedRouteExclude = ensureSequenceItems(&lines, keyIdx: tunIdx + 1, keyIndent: 2, required: routeExcludeCIDRs)
+        }
+
+        let addedPrependRules: [String]
+        if let prIdx = findKeyLine(lines, start: 0, end: lines.count, key: "prepend-rules", exactIndent: 0) {
+            addedPrependRules = ensureSequenceItems(&lines, keyIdx: prIdx, keyIndent: 0, required: prependRules)
+        } else {
+            if let last = lines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.append("")
+            }
+            let prIdx = lines.count
+            lines.append("prepend-rules:")
+            addedPrependRules = ensureSequenceItems(&lines, keyIdx: prIdx, keyIndent: 0, required: prependRules)
+        }
+
+        var merged = lines.joined(separator: lineEnding)
+        if !merged.isEmpty { merged += lineEnding }
+        return MergeOutcome(merged: merged, addedRouteExclude: addedRouteExclude, addedPrependRules: addedPrependRules)
+    }
+}
+
 // MARK: - RFC 6455 WebSocket Framing Helper
 
 enum WebSocketCodec {

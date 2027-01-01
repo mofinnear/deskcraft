@@ -354,9 +354,18 @@
               </div>
               <div class="epLabel">已自动收录可用线路：${escHtml(routeSummary)}</div>
               ${localInfo.hasTunProxy ? `
-                <div class="epItem" style="margin-top:10px;border-color:rgba(245,158,11,0.4)">
-                  <div><div class="epLabel" style="color:#fbbf24">检测到 Clash / TUN 代理网卡</div><div class="epLabel">建议放行 100.64.0.0/10 与局域网避免绕远</div></div>
-                  <button id="btnCopyClashRule" class="btn sm">复制直连规则</button>
+                <div class="epItem" style="margin-top:10px;border-color:rgba(245,158,11,0.4);flex-direction:column;align-items:stretch;gap:8px">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <div>
+                      <div class="epLabel" style="color:#fbbf24">检测到 Clash / TUN 代理网卡${localInfo.detectedProxy && localInfo.detectedProxy !== 'unknown_or_none' ? ` (${escHtml(localInfo.detectedProxy)})` : ''}</div>
+                      <div class="epLabel">建议放行 100.64.0.0/10 与局域网避免绕远</div>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                      <button id="btnAutoFixClash" class="btn primary sm">一键自动配置 Clash 直连</button>
+                      <button id="btnCopyClashRule" class="btn sm">复制规则</button>
+                    </div>
+                  </div>
+                  <div id="clashFixResult" class="epLabel" style="color:#22c7d8;line-height:1.45">${localInfo.clashConfigured ? '✅ 检测到 Clash Verge Merge.yaml 已包含直连分流规则' : ''}</div>
                 </div>` : ''}
             </div>
             <div class="card">
@@ -451,13 +460,49 @@
         }
       };
       const clashSnippet = `# Clash Verge / Mihomo 直连分流规则（避免 DeskCraft 走代理绕远）
-- PROCESS-NAME,deskcraft-agent.exe,DIRECT
 - PROCESS-NAME,DeskCraft,DIRECT
+- PROCESS-NAME,deskcraft-agent.exe,DIRECT
+- PROCESS-NAME,DropCraft,DIRECT
+- PROCESS-NAME,dropcraft-agent.exe,DIRECT
 - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
 - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
 - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
 - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-# TUN 模式 tun.route-exclude-address 建议加入：100.64.0.0/10 和 192.168.0.0/16`;
+# TUN 模式 tun.route-exclude-address 建议加入：100.64.0.0/10、192.168.0.0/16、10.0.0.0/8`;
+      if ($('btnAutoFixClash')) {
+        $('btnAutoFixClash').onclick = async () => {
+          const btn = $('btnAutoFixClash');
+          const resEl = $('clashFixResult');
+          btn.disabled = true;
+          btn.textContent = '配置中…';
+          try {
+            const r = await fetch('/api/local-fix-clash', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}'
+            });
+            const data = await r.json();
+            if (resEl) {
+              resEl.style.color = data.ok ? '#22c7d8' : '#ff6b6b';
+              resEl.textContent = data.message || (data.ok ? '✅ 配置完成' : '❌ 配置失败');
+            }
+            if (data.ok) {
+              localInfo.clashConfigured = true;
+              showToast(data.status === 'not_installed' ? '⚠️ 未检测到 Clash Verge，可点「复制规则」手动粘贴' : '✅ 已自动配置 Clash 直连规则');
+            } else {
+              showToast('❌ Clash 自动配置失败');
+            }
+          } catch (e) {
+            if (resEl) {
+              resEl.style.color = '#ff6b6b';
+              resEl.textContent = '请求失败，请点右侧「复制规则」手动粘贴';
+            }
+          } finally {
+            btn.disabled = false;
+            btn.textContent = '一键自动配置 Clash 直连';
+          }
+        };
+      }
       if ($('btnCopyClashRule')) {
         $('btnCopyClashRule').onclick = () => copyTextRobust(clashSnippet).then(() => showToast('✅ 已复制 Clash Verge 直连规则'));
       }

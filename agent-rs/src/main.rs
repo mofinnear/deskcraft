@@ -1,7 +1,9 @@
+mod clash_fix;
 mod h264_enc;
+mod mcp;
 mod protocol;
 
-use h264_enc::{fast_frame_fingerprint, H264SoftwareEncoder};
+use h264_enc::{fast_frame_fingerprint, DirtyGridTracker, H264SoftwareEncoder};
 
 use axum::{
     extract::{
@@ -83,6 +85,18 @@ struct Args {
     /// Only open the existing DeskCraft Web UI in default browser and exit
     #[arg(long, default_value_t = false, conflicts_with = "no_open")]
     open_only: bool,
+
+    /// Run zero-dependency stdio JSON-RPC 2.0 MCP Server for AI Agents
+    #[arg(long, default_value_t = false)]
+    mcp: bool,
+
+    /// Auto-configure Clash Verge Rev direct bypass rules (Merge.yaml) and exit
+    #[arg(long, default_value_t = false)]
+    fix_clash: bool,
+
+    /// Preview --fix-clash changes without writing files
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,9 +156,19 @@ struct LocalHostInfo {
     port: u16,
     active_clients: usize,
     has_tun_proxy: bool,
+    clash_installed: bool,
+    clash_configured: bool,
+    detected_proxy: String,
     lan_addresses: Vec<EndpointItem>,
     tailscale_addresses: Vec<EndpointItem>,
     config: StreamQualityConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct FixClashRequest {
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -724,6 +748,7 @@ async fn local_info_handler(
             url: format!("http://{}:{}/", c.ip, state.port),
         })
         .collect();
+    let clash_diag = clash_fix::diagnose_clash();
     let info = LocalHostInfo {
         version: AGENT_VERSION.into(),
         host_name: state.host_name.clone(),
@@ -732,11 +757,38 @@ async fn local_info_handler(
         port: state.port,
         active_clients: state.active_clients.load(Ordering::Relaxed),
         has_tun_proxy: detected.has_tun_proxy,
+        clash_installed: clash_diag.installed,
+        clash_configured: clash_diag.already_configured,
+        detected_proxy: clash_diag.detected_proxy,
         lan_addresses,
         tailscale_addresses,
         config: state.config.read().await.clone(),
     };
     Json(info).into_response()
+}
+
+async fn local_fix_clash_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if !addr.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, "Localhost only").into_response();
+    }
+    let dry_run = if body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<FixClashRequest>(&body)
+            .map(|r| r.dry_run)
+            .unwrap_or(false)
+    };
+    match clash_fix::apply_clash_bypass(None, dry_run) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "message": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn local_pin_refresh_handler(
@@ -951,6 +1003,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
 async fn main() {
     let args = Args::parse();
 
+    if args.mcp {
+        mcp::run_mcp_stdio();
+        return;
+    }
+
+    if args.fix_clash {
+        match clash_fix::apply_clash_bypass(None, args.dry_run) {
+            Ok(res) => {
+                println!("[DeskCraft ClashFix] {}", res.message);
+                return;
+            }
+            Err(err) => {
+                eprintln!("[DeskCraft ClashFix ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let bind_ip = match resolve_bind_ip(&args.bind, args.interface.as_deref()) {
         Ok(ip) => ip,
         Err(msg) => {
@@ -1074,6 +1144,7 @@ async fn main() {
         .route("/api/local-info", get(local_info_handler))
         .route("/api/local-pin/refresh", post(local_pin_refresh_handler))
         .route("/api/local-config", post(local_config_handler))
+        .route("/api/local-fix-clash", post(local_fix_clash_handler))
         .route("/ws", get(ws_handler))
         .with_state(state.clone());
 
@@ -1158,12 +1229,13 @@ async fn main() {
     });
 
     // Dedicated Adaptive Capture + OpenH264 Inter-Frame Encoder Thread
-    // Features: Cached Monitor handle + Static-Screen Zero-Traffic Skip + H.264 (5-10x less bandwidth than JPEG!)
+    // Features: Cached Monitor handle + 8x6 DirtyGridTracker + Static-Screen Zero-Traffic Skip + H.264 ScreenContentRealTime
     let cap_state = state.clone();
     std::thread::Builder::new()
         .name("deskcraft-capture".into())
         .spawn(move || {
             let mut h264 = H264SoftwareEncoder::new();
+            let mut dirty_grid = DirtyGridTracker::new();
             let mut cached_mon: Option<(usize, Monitor)> = None;
             let mut last_hash: u64 = 0;
             let mut last_sent_at = Instant::now() - Duration::from_secs(10);
@@ -1174,6 +1246,7 @@ async fn main() {
                 if cap_state.active_clients.load(Ordering::Relaxed) == 0 {
                     cached_mon = None;
                     last_hash = 0;
+                    dirty_grid.reset();
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
@@ -1192,6 +1265,7 @@ async fn main() {
                     if let Ok(mons) = Monitor::all() {
                         if let Some(m) = mons.into_iter().nth(cfg.display_index).or_else(|| Monitor::all().ok()?.into_iter().next()) {
                             cached_mon = Some((cfg.display_index, m));
+                            dirty_grid.reset();
                         }
                     }
                 }
@@ -1203,10 +1277,10 @@ async fn main() {
                     continue;
                 };
 
-                // Static-Screen Zero-Traffic Skip: skip encoding when screen hasn't changed!
+                // Static-Screen Zero-Traffic Skip: fast pre-filter before resize!
                 let fp = fast_frame_fingerprint(rgba.as_raw());
-                let is_static = !want_key && fp == last_hash && last_sent_at.elapsed() < Duration::from_millis(1500);
-                if is_static {
+                let is_static_raw = !want_key && fp == last_hash && last_sent_at.elapsed() < Duration::from_millis(1500);
+                if is_static_raw {
                     let elapsed = started.elapsed();
                     if elapsed < frame_interval {
                         std::thread::sleep(frame_interval - elapsed);
@@ -1218,11 +1292,21 @@ async fn main() {
                 let (tw, th) = cfg.target_size(rgba.width(), rgba.height());
                 let dyn_img = DynamicImage::ImageRgba8(rgba);
                 let filter = if cfg.fps >= 30 { FilterType::Nearest } else { FilterType::Triangle };
-                let rgb = if tw != dyn_img.width() || th != dyn_img.height() {
+                let mut rgb = if tw != dyn_img.width() || th != dyn_img.height() {
                     dyn_img.resize_exact(tw, th, filter).to_rgb8()
                 } else {
                     dyn_img.to_rgb8()
                 };
+
+                // 8x6 Dirty-Tile Detection + Static-Region Temporal Denoise
+                let (dirty_tiles, _) = dirty_grid.process(rgb.as_mut(), tw, th);
+                if dirty_tiles == 0 && !want_key && last_sent_at.elapsed() < Duration::from_millis(1500) {
+                    let elapsed = started.elapsed();
+                    if elapsed < frame_interval {
+                        std::thread::sleep(frame_interval - elapsed);
+                    }
+                    continue;
+                }
 
                 let pkt_opt: Option<Vec<u8>> = if cfg.codec != "jpeg"
                     && h264.ensure_configured(tw, th, cfg.fps, cfg.max_bitrate_mbps)

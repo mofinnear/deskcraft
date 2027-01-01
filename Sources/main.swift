@@ -27,6 +27,7 @@ final class DeskCraftStore: ObservableObject {
     @Published var hasScreenPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var hostStatusMessage: String = ""
+    @Published var clashFixResultMessage: String = ""
 
     // Client connection form & peers
     @Published var connectHost: String = ""
@@ -118,6 +119,8 @@ final class DeskCraftStore: ObservableObject {
     # 1. 在「覆写 / 规则」中添加：
     - PROCESS-NAME,DeskCraft,DIRECT
     - PROCESS-NAME,deskcraft-agent.exe,DIRECT
+    - PROCESS-NAME,DropCraft,DIRECT
+    - PROCESS-NAME,dropcraft-agent.exe,DIRECT
     - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
     - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
     - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
@@ -125,7 +128,22 @@ final class DeskCraftStore: ObservableObject {
     # 2. 若开启 TUN 模式，建议在 tun.route-exclude-address 中加入：
     #    - 100.64.0.0/10
     #    - 192.168.0.0/16
+    #    - 10.0.0.0/8
     """
+
+    func autoConfigureClashBypass() {
+        let res = ClashVergeFixer.applyBypass()
+        clashFixResultMessage = res.message
+        if !res.ok {
+            toast("❌ Clash 自动配置失败")
+        } else if res.status == "not_installed" {
+            toast("⚠️ 未检测到 Clash Verge，可点「复制规则」")
+        } else if res.alreadyConfigured {
+            toast("✅ Clash Verge 直连规则已就绪")
+        } else {
+            toast("✅ 已自动写入 Clash Verge 直连规则")
+        }
+    }
 
     func applyScenePreset(resolution: ResolutionPreset, fps: Int, mbps: Double, name: String) {
         hostConfig.resolution = resolution
@@ -820,11 +838,39 @@ struct DeskCraftRootView: View {
                                     .foregroundColor(.white.opacity(0.48))
                             }
                             Spacer()
-                            Button("复制分流规则") {
-                                store.copyToPasteboard(DeskCraftStore.clashDirectRulesSnippet, label: " Clash Verge 直连规则")
+                            if store.hasTunProxy {
+                                Button("一键自动配置 Clash 直连") {
+                                    store.autoConfigureClashBypass()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.mini)
+
+                                Button("复制规则") {
+                                    store.copyToPasteboard(DeskCraftStore.clashDirectRulesSnippet, label: " Clash Verge 直连规则")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            } else {
+                                Button("一键配置 Clash") {
+                                    store.autoConfigureClashBypass()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button("复制规则") {
+                                    store.copyToPasteboard(DeskCraftStore.clashDirectRulesSnippet, label: " Clash Verge 直连规则")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        }
+
+                        if !store.clashFixResultMessage.isEmpty {
+                            Text(store.clashFixResultMessage)
+                                .font(.system(size: 10.5))
+                                .foregroundColor(accent)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1439,6 +1485,23 @@ enum DeskCraftEntry {
             fputs("FAIL: smart parser space-sep\n", stderr); exit(1)
         }
 
-        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
+        // 6. Clash Verge YAML merge self-test (isolated temp directory only!)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskcraft_swift_clash_test_\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let tmpMerge = tmpDir.appendingPathComponent("Merge.yaml")
+        let sampleYAML = "tun:\n  enable: true\nprepend-rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n"
+        try! sampleYAML.write(to: tmpMerge, atomically: true, encoding: .utf8)
+        let r1 = ClashVergeFixer.applyBypass(targetOverride: tmpMerge, dryRun: false)
+        let r2 = ClashVergeFixer.applyBypass(targetOverride: tmpMerge, dryRun: false)
+        let mergedText = try! String(contentsOf: tmpMerge, encoding: .utf8)
+        guard r1.ok && r1.changed && r1.backupPath != nil && FileManager.default.fileExists(atPath: r1.backupPath!)
+                && mergedText.contains("enable: true") && mergedText.contains("PROCESS-NAME,DropCraft,DIRECT")
+                && mergedText.contains("100.64.0.0/10") && r2.ok && !r2.changed && r2.alreadyConfigured else {
+            fputs("FAIL: ClashVergeFixer idempotent merge\n", stderr); exit(1)
+        }
+
+        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, clash_merge=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
     }
 }
