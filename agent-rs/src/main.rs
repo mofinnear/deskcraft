@@ -21,10 +21,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc as std_mpsc, Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, RwLock};
 use xcap::Monitor;
@@ -77,7 +77,7 @@ struct Args {
     no_open: bool,
 
     /// Only open the existing DeskCraft Web UI in default browser and exit
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "no_open")]
     open_only: bool,
 }
 
@@ -128,9 +128,11 @@ struct SharedState {
     monitor_rects: RwLock<Vec<CachedMonitorRect>>,
     video_tx: broadcast::Sender<Arc<Vec<u8>>>,
     ctrl_tx: broadcast::Sender<String>,
-    input_tx: std_mpsc::SyncSender<InputCommand>,
+    input_tx: std_mpsc::Sender<InputCommand>,
     clip_tx: std_mpsc::SyncSender<ClipboardCommand>,
     active_clients: AtomicUsize,
+    clipboard_sync_enabled: AtomicBool,
+    auth_guard: Mutex<(u32, Option<Instant>)>,
     last_clipboard_norm: Mutex<String>,
 }
 
@@ -280,17 +282,45 @@ fn open_in_browser(url: &str) -> bool {
     }
 }
 
-/// Probes http://127.0.0.1:<port>/health to check if an existing DeskCraft instance is already running.
-fn probe_existing_deskcraft(port: u16) -> Option<HealthResponse> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn format_host_url(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("http://{v4}:{port}/"),
+        IpAddr::V6(v6) => format!("http://[{v6}]:{port}/"),
+    }
+}
+
+/// Probes http://<probe_ip>:<port>/health with a bounded 16 KiB read to check if DeskCraft is already running.
+fn probe_existing_deskcraft(probe_ip: IpAddr, port: u16) -> Option<HealthResponse> {
+    let addr = SocketAddr::new(probe_ip, port);
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let host_hdr = match probe_ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = String::new();
-    let _ = stream.read_to_string(&mut buf);
-    let (_, body) = buf.split_once("\r\n\r\n")?;
+    let mut raw = Vec::with_capacity(1024);
+    let _ = stream.take(16 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (hdr, body) = text.split_once("\r\n\r\n")?;
+    if !hdr.starts_with("HTTP/1.1 200") && !hdr.starts_with("HTTP/1.0 200") {
+        return None;
+    }
     let parsed: HealthResponse = serde_json::from_str(body.trim()).ok()?;
     if parsed.app == "deskcraft-agent" {
         Some(parsed)
@@ -369,13 +399,17 @@ fn probe_displays() -> (Vec<DisplayDescriptor>, Vec<CachedMonitorRect>) {
 }
 
 /// Dedicated single-thread FIFO OS input worker owning ONE persistent Enigo instance.
-fn spawn_input_worker() -> std_mpsc::SyncSender<InputCommand> {
-    let (tx, rx) = std_mpsc::sync_channel::<InputCommand>(256);
+/// Uses an unbounded channel so release/keyUp/disconnect events are NEVER dropped.
+fn spawn_input_worker() -> std_mpsc::Sender<InputCommand> {
+    let (tx, rx) = std_mpsc::channel::<InputCommand>();
     std::thread::Builder::new()
         .name("deskcraft-input".into())
         .spawn(move || {
             let mut enigo = Enigo::new(&Settings::default()).ok();
             let mut held_buttons: [bool; 3] = [false; 3];
+            let mut held_mods: [bool; 4] = [false; 4]; // [shift, ctrl, alt, meta]
+            let mod_keys = [Key::Shift, Key::Control, Key::Alt, Key::Meta];
+
             while let Ok(cmd) = rx.recv() {
                 if enigo.is_none() {
                     enigo = Enigo::new(&Settings::default()).ok();
@@ -389,13 +423,21 @@ fn spawn_input_worker() -> std_mpsc::SyncSender<InputCommand> {
                                 held_buttons[idx] = false;
                             }
                         }
+                        for idx in 0..4 {
+                            if held_mods[idx] {
+                                let _ = e.key(mod_keys[idx], Direction::Release);
+                                held_mods[idx] = false;
+                            }
+                        }
                     }
                     InputCommand::Event { env, bounds } => match env.msg_type.as_str() {
                         "input_mouse" => {
                             let nx = env.x.unwrap_or(0.5).clamp(0.0, 1.0);
                             let ny = env.y.unwrap_or(0.5).clamp(0.0, 1.0);
-                            let px = bounds.x + (nx * bounds.width as f64) as i32;
-                            let py = bounds.y + (ny * bounds.height as f64) as i32;
+                            let max_x = bounds.x + (bounds.width.saturating_sub(1) as i32);
+                            let max_y = bounds.y + (bounds.height.saturating_sub(1) as i32);
+                            let px = (bounds.x + (nx * bounds.width as f64) as i32).clamp(bounds.x, max_x);
+                            let py = (bounds.y + (ny * bounds.height as f64) as i32).clamp(bounds.y, max_y);
                             let _ = e.move_mouse(px, py, Coordinate::Abs);
                             let (btn_idx, btn) = match env.button.unwrap_or(0) {
                                 1 => (1, Button::Middle),
@@ -425,12 +467,37 @@ fn spawn_input_worker() -> std_mpsc::SyncSender<InputCommand> {
                             }
                         }
                         "input_key" => {
-                            let dir = if env.is_down.unwrap_or(true) {
-                                Direction::Press
+                            let is_down = env.is_down.unwrap_or(true);
+                            let dir = if is_down { Direction::Press } else { Direction::Release };
+                            let shift = env.shift.unwrap_or(false);
+                            let ctrl = env.ctrl.unwrap_or(false);
+                            let alt = env.alt.unwrap_or(false);
+                            let meta = env.meta.unwrap_or(false);
+
+                            let is_standalone_mod = matches!(
+                                env.code.as_deref(),
+                                Some("ShiftLeft" | "ShiftRight" | "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight")
+                            );
+                            if !is_standalone_mod {
+                                let desired = [shift, ctrl, alt, meta];
+                                for idx in 0..4 {
+                                    if desired[idx] != held_mods[idx] {
+                                        let _ = e.key(mod_keys[idx], if desired[idx] { Direction::Press } else { Direction::Release });
+                                        held_mods[idx] = desired[idx];
+                                    }
+                                }
                             } else {
-                                Direction::Release
-                            };
-                            if let Some(k) = map_key(env.key.as_deref(), env.code.as_deref(), env.key_code) {
+                                match env.code.as_deref() {
+                                    Some("ShiftLeft" | "ShiftRight") => held_mods[0] = is_down,
+                                    Some("ControlLeft" | "ControlRight") => held_mods[1] = is_down,
+                                    Some("AltLeft" | "AltRight") => held_mods[2] = is_down,
+                                    Some("MetaLeft" | "MetaRight") => held_mods[3] = is_down,
+                                    _ => {}
+                                }
+                            }
+
+                            let has_combo_mod = ctrl || alt || meta;
+                            if let Some(k) = map_key(env.key.as_deref(), env.code.as_deref(), env.key_code, shift, has_combo_mod) {
                                 let _ = e.key(k, dir);
                             }
                         }
@@ -443,14 +510,14 @@ fn spawn_input_worker() -> std_mpsc::SyncSender<InputCommand> {
     tx
 }
 
-fn map_key(key: Option<&str>, code: Option<&str>, mac_vk: Option<i32>) -> Option<Key> {
+fn map_key(key: Option<&str>, code: Option<&str>, mac_vk: Option<i32>, shift: bool, has_combo_mod: bool) -> Option<Key> {
     if let Some(c) = code {
-        if let Some(k) = map_w3c_code(c) {
+        if let Some(k) = map_w3c_code(c, shift, has_combo_mod) {
             return Some(k);
         }
     }
     if let Some(vk) = mac_vk {
-        if let Some(k) = map_macos_vk(vk) {
+        if let Some(k) = map_macos_vk(vk, shift, has_combo_mod) {
             return Some(k);
         }
     }
@@ -463,19 +530,58 @@ fn map_key(key: Option<&str>, code: Option<&str>, mac_vk: Option<i32>) -> Option
     None
 }
 
-fn map_w3c_code(code: &str) -> Option<Key> {
+fn map_w3c_code(code: &str, shift: bool, has_combo_mod: bool) -> Option<Key> {
     if let Some(rest) = code.strip_prefix("Key") {
         if let Some(ch) = rest.chars().next() {
-            return Some(Key::Unicode(ch.to_ascii_lowercase()));
+            #[cfg(target_os = "windows")]
+            if has_combo_mod {
+                let upper = ch.to_ascii_uppercase() as u32;
+                if (0x41..=0x5A).contains(&upper) {
+                    return Some(Key::Other(upper));
+                }
+            }
+            let _ = has_combo_mod;
+            let out = if shift { ch.to_ascii_uppercase() } else { ch.to_ascii_lowercase() };
+            return Some(Key::Unicode(out));
         }
     }
     if let Some(rest) = code.strip_prefix("Digit") {
         if let Some(ch) = rest.chars().next() {
-            return Some(Key::Unicode(ch));
+            #[cfg(target_os = "windows")]
+            if has_combo_mod {
+                let vk = ch as u32;
+                if (0x30..=0x39).contains(&vk) {
+                    return Some(Key::Other(vk));
+                }
+            }
+            let shifted = match ch {
+                '1' => '!', '2' => '@', '3' => '#', '4' => '$', '5' => '%',
+                '6' => '^', '7' => '&', '8' => '*', '9' => '(', '0' => ')',
+                _ => ch,
+            };
+            return Some(Key::Unicode(if shift { shifted } else { ch }));
+        }
+    }
+    if let Some(rest) = code.strip_prefix("Numpad") {
+        if rest.len() == 1 {
+            if let Some(ch) = rest.chars().next() {
+                if ch.is_ascii_digit() {
+                    return Some(Key::Unicode(ch));
+                }
+            }
+        }
+        match rest {
+            "Enter" => return Some(Key::Return),
+            "Add" => return Some(Key::Unicode('+')),
+            "Subtract" => return Some(Key::Unicode('-')),
+            "Multiply" => return Some(Key::Unicode('*')),
+            "Divide" => return Some(Key::Unicode('/')),
+            "Decimal" => return Some(Key::Unicode('.')),
+            _ => {}
         }
     }
     match code {
-        "Enter" | "NumpadEnter" => Some(Key::Return),
+        "Enter" => Some(Key::Return),
         "Backspace" => Some(Key::Backspace),
         "Tab" => Some(Key::Tab),
         "Space" => Some(Key::Space),
@@ -498,22 +604,22 @@ fn map_w3c_code(code: &str) -> Option<Key> {
         "F4" => Some(Key::F4), "F5" => Some(Key::F5), "F6" => Some(Key::F6),
         "F7" => Some(Key::F7), "F8" => Some(Key::F8), "F9" => Some(Key::F9),
         "F10" => Some(Key::F10), "F11" => Some(Key::F11), "F12" => Some(Key::F12),
-        "Minus" => Some(Key::Unicode('-')),
-        "Equal" => Some(Key::Unicode('=')),
-        "BracketLeft" => Some(Key::Unicode('[')),
-        "BracketRight" => Some(Key::Unicode(']')),
-        "Backslash" => Some(Key::Unicode('\\')),
-        "Semicolon" => Some(Key::Unicode(';')),
-        "Quote" => Some(Key::Unicode('\'')),
-        "Comma" => Some(Key::Unicode(',')),
-        "Period" => Some(Key::Unicode('.')),
-        "Slash" => Some(Key::Unicode('/')),
-        "Backquote" => Some(Key::Unicode('`')),
+        "Minus" => Some(Key::Unicode(if shift { '_' } else { '-' })),
+        "Equal" => Some(Key::Unicode(if shift { '+' } else { '=' })),
+        "BracketLeft" => Some(Key::Unicode(if shift { '{' } else { '[' })),
+        "BracketRight" => Some(Key::Unicode(if shift { '}' } else { ']' })),
+        "Backslash" => Some(Key::Unicode(if shift { '|' } else { '\\' })),
+        "Semicolon" => Some(Key::Unicode(if shift { ':' } else { ';' })),
+        "Quote" => Some(Key::Unicode(if shift { '"' } else { '\'' })),
+        "Comma" => Some(Key::Unicode(if shift { '<' } else { ',' })),
+        "Period" => Some(Key::Unicode(if shift { '>' } else { '.' })),
+        "Slash" => Some(Key::Unicode(if shift { '?' } else { '/' })),
+        "Backquote" => Some(Key::Unicode(if shift { '~' } else { '`' })),
         _ => None,
     }
 }
 
-fn map_macos_vk(vk: i32) -> Option<Key> {
+fn map_macos_vk(vk: i32, shift: bool, has_combo_mod: bool) -> Option<Key> {
     let code = match vk {
         0 => "KeyA", 1 => "KeyS", 2 => "KeyD", 3 => "KeyF", 4 => "KeyH", 5 => "KeyG",
         6 => "KeyZ", 7 => "KeyX", 8 => "KeyC", 9 => "KeyV", 11 => "KeyB", 12 => "KeyQ",
@@ -531,7 +637,7 @@ fn map_macos_vk(vk: i32) -> Option<Key> {
         123 => "ArrowLeft", 124 => "ArrowRight", 125 => "ArrowDown", 126 => "ArrowUp",
         _ => return None,
     };
-    map_w3c_code(code)
+    map_w3c_code(code, shift, has_combo_mod)
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -569,12 +675,34 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                     let Ok(env) = serde_json::from_str::<ControlEnvelope>(&txt) else { continue; };
                     match env.msg_type.as_str() {
                         "auth" => {
-                            let pin = env.pin.unwrap_or_default();
-                            if pin.trim() == state.pin {
-                                if !authed {
-                                    authed = true;
-                                    state.active_clients.fetch_add(1, Ordering::Relaxed);
+                            if authed {
+                                continue;
+                            }
+                            let locked_remaining = {
+                                let guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.1.and_then(|until| until.checked_duration_since(Instant::now()))
+                            };
+                            if let Some(rem) = locked_remaining {
+                                let reply = ControlEnvelope {
+                                    msg_type: "auth_fail".into(),
+                                    ok: Some(false),
+                                    message: Some(format!("失败次数过多，请 {} 秒后再试", rem.as_secs().max(1))),
+                                    ..Default::default()
+                                };
+                                if let Ok(j) = serde_json::to_string(&reply) {
+                                    let _ = sender.send(Message::Text(j)).await;
                                 }
+                                break;
+                            }
+                            let pin = env.pin.unwrap_or_default();
+                            if constant_time_eq(pin.trim(), &state.pin) {
+                                {
+                                    let mut guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.0 = 0;
+                                    guard.1 = None;
+                                }
+                                authed = true;
+                                state.active_clients.fetch_add(1, Ordering::Relaxed);
                                 let cfg = state.config.read().await.clone();
                                 let displays = state.displays.read().await.clone();
                                 let reply = ControlEnvelope {
@@ -588,20 +716,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 if let Ok(j) = serde_json::to_string(&reply) {
                                     let _ = sender.send(Message::Text(j)).await;
                                 }
-                                if cfg.clipboard_sync {
-                                    let clip = state.last_clipboard_norm.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                    if !clip.is_empty() {
-                                        let cmsg = ControlEnvelope {
-                                            msg_type: "clipboard_sync".into(),
-                                            text: Some(clip),
-                                            ..Default::default()
-                                        };
-                                        if let Ok(j) = serde_json::to_string(&cmsg) {
-                                            let _ = sender.send(Message::Text(j)).await;
-                                        }
+                            } else {
+                                {
+                                    let mut guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.0 += 1;
+                                    if guard.0 >= 5 {
+                                        guard.1 = Some(Instant::now() + Duration::from_secs(30));
+                                        guard.0 = 0;
                                     }
                                 }
-                            } else {
                                 let reply = ControlEnvelope {
                                     msg_type: "auth_fail".into(),
                                     ok: Some(false),
@@ -621,6 +744,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 cfg.max_bitrate_mbps = cfg.max_bitrate_mbps.clamp(1.0, 30.0);
                                 let disp_count = state.monitor_rects.read().await.len().max(1);
                                 cfg.display_index = cfg.display_index.min(disp_count - 1);
+                                state.clipboard_sync_enabled.store(cfg.clipboard_sync, Ordering::Relaxed);
                                 *state.config.write().await = cfg.clone();
                                 let sync = ControlEnvelope {
                                     msg_type: "stream_config".into(),
@@ -634,7 +758,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                         }
                         "clipboard_sync" if authed => {
                             if let Some(text) = env.text {
-                                let enabled = state.config.read().await.clipboard_sync;
+                                let enabled = state.clipboard_sync_enabled.load(Ordering::Relaxed);
                                 if enabled && !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
                                     let norm = normalize_newlines(&text);
                                     *state.last_clipboard_norm.lock().unwrap_or_else(|e| e.into_inner()) = norm;
@@ -648,9 +772,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                             let bounds = rects.get(disp_idx).or_else(|| rects.first()).copied().unwrap_or(CachedMonitorRect {
                                 x: 0, y: 0, width: 1920, height: 1080,
                             });
-                            let _ = state.input_tx.try_send(InputCommand::Event { env, bounds });
+                            let _ = state.input_tx.send(InputCommand::Event { env, bounds });
                         }
-                        "ping" => {
+                        "ping" if authed => {
                             let pong = ControlEnvelope {
                                 msg_type: "pong".into(),
                                 ts: env.ts,
@@ -687,7 +811,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
     }
 
     if authed {
-        let _ = state.input_tx.try_send(InputCommand::ReleaseAllButtons);
+        let _ = state.input_tx.send(InputCommand::ReleaseAllButtons);
         state.active_clients.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -695,15 +819,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let local_url = format!("http://127.0.0.1:{}/", args.port);
-    let should_open_browser = !args.no_open;
-
-    // --open-only: just open the control page and exit
-    if args.open_only {
-        println!("[DeskCraft] 正在打开本机控制页: {local_url}");
-        let _ = open_in_browser(&local_url);
-        return;
-    }
 
     let bind_ip = match resolve_bind_ip(&args.bind, args.interface.as_deref()) {
         Ok(ip) => ip,
@@ -712,6 +827,45 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    let probe_ip = if bind_ip.is_unspecified() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        bind_ip
+    };
+    let local_url = format_host_url(probe_ip, args.port);
+
+    // Skip auto-open on headless Linux (no DISPLAY & no WAYLAND_DISPLAY) unless --open was explicitly passed
+    let is_headless_linux = cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var("DISPLAY").unwrap_or_default().is_empty()
+        && std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty();
+    let should_open_browser = !args.no_open && (!is_headless_linux || args.open);
+
+    // --open-only: verify existing DeskCraft instance and open browser
+    if args.open_only {
+        if let Some(existing) = probe_existing_deskcraft(probe_ip, args.port) {
+            println!(
+                "[DeskCraft] 正在打开已有 DeskCraft v{} 控制页 (PID {}): {}",
+                existing.version, existing.pid, local_url
+            );
+            let _ = open_in_browser(&local_url);
+            return;
+        }
+        eprintln!("[DeskCraft ERROR] 未检测到运行中的 DeskCraft 实例 ({local_url})");
+        std::process::exit(1);
+    }
+
+    let pin = match args.pin {
+        Some(p) => {
+            let trimmed = p.trim().to_string();
+            if trimmed.is_empty() {
+                eprintln!("[DeskCraft ERROR] --pin 不能为空");
+                std::process::exit(2);
+            }
+            trimmed
+        }
+        None => format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999)),
+    };
+
     let bind_addr = SocketAddr::new(bind_ip, args.port);
 
     // Step 1: Bind port FIRST before printing Ready banner or spawning workers!
@@ -719,7 +873,7 @@ async fn main() {
         Ok(l) => l,
         Err(err) => {
             if err.kind() == std::io::ErrorKind::AddrInUse {
-                if let Some(existing) = probe_existing_deskcraft(args.port) {
+                if let Some(existing) = probe_existing_deskcraft(probe_ip, args.port) {
                     println!(
                         "[DeskCraft] 检测到已有 DeskCraft v{} 实例正在监听端口 {} (PID {}, 主机: {})。",
                         existing.version, existing.port, existing.pid, existing.host_name
@@ -745,7 +899,6 @@ async fn main() {
         }
     };
 
-    let pin = args.pin.unwrap_or_else(|| format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999)));
     let host_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| format!("DeskCraft-{}", std::env::consts::OS));
@@ -777,6 +930,8 @@ async fn main() {
         input_tx,
         clip_tx,
         active_clients: AtomicUsize::new(0),
+        clipboard_sync_enabled: AtomicBool::new(true),
+        auth_guard: Mutex::new((0, None)),
         last_clipboard_norm: Mutex::new(String::new()),
     });
 
@@ -819,7 +974,9 @@ async fn main() {
                         }
                     }
                 }
-                if clip_state.active_clients.load(Ordering::Relaxed) > 0 {
+                if clip_state.active_clients.load(Ordering::Relaxed) > 0
+                    && clip_state.clipboard_sync_enabled.load(Ordering::Relaxed)
+                {
                     if cb.is_none() {
                         cb = arboard::Clipboard::new().ok();
                     }
@@ -916,7 +1073,7 @@ async fn main() {
 
     // Wait briefly until server task is actively serving /health before printing Ready banner!
     for _ in 0..20 {
-        if probe_existing_deskcraft(args.port).is_some() {
+        if probe_existing_deskcraft(probe_ip, args.port).is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

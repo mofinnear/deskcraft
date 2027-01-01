@@ -113,6 +113,7 @@ enum WebSocketCodec {
             offset += 8
         }
 
+        if opcode >= 0x8 && (payloadLen > 125 || !fin) { return .protocolError }
         if payloadLen > maxPayloadBytes { return .protocolError }
         let maskLen = masked ? 4 : 0
         let totalLen = offset + maskLen + Int(payloadLen)
@@ -378,6 +379,7 @@ final class DeskCraftHostServer: @unchecked Sendable {
 
     var onControlMessage: ((HostPeerConnection, ControlEnvelope) -> Void)?
     var onPeerCountChanged: ((Int) -> Void)?
+    var onListenerFailed: ((String) -> Void)?
 
     func start(port: UInt16, serviceName: String) throws {
         stop()
@@ -388,6 +390,11 @@ final class DeskCraftHostServer: @unchecked Sendable {
         params.allowLocalEndpointReuse = true
         let l = try NWListener(using: params, on: nwPort)
         l.service = NWListener.Service(name: serviceName, type: "_deskcraft._tcp")
+        l.stateUpdateHandler = { [weak self] state in
+            if case .failed(let err) = state {
+                self?.onListenerFailed?(err.localizedDescription)
+            }
+        }
         l.newConnectionHandler = { [weak self] conn in
             self?.accept(conn)
         }
@@ -526,6 +533,7 @@ final class DeskCraftClientSession: ObservableObject {
     @Published var remoteClipboardPreview: String = ""
 
     private var wsTask: URLSessionWebSocketTask?
+    private var sessionId = UUID()
     private let decoder = H264HardwareDecoder()
     private var frameCounter = 0
     private var byteCounter = 0
@@ -541,6 +549,8 @@ final class DeskCraftClientSession: ObservableObject {
         }
         statusText = "正在连接 \(cleanHost):\(port)…"
         activeConfig = initialConfig
+        let sid = UUID()
+        sessionId = sid
         let task = URLSession.shared.webSocketTask(with: url)
         task.maximumMessageSize = 32 * 1024 * 1024
         wsTask = task
@@ -552,11 +562,12 @@ final class DeskCraftClientSession: ObservableObject {
             clientName: Host.current().localizedName ?? "DeskCraft Mac",
             config: initialConfig
         ))
-        receiveLoop(task: task)
+        receiveLoop(task: task, sid: sid)
         startStatsTimer()
     }
 
     func disconnect() {
+        sessionId = UUID()
         statsTimer?.invalidate()
         statsTimer = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
@@ -599,7 +610,7 @@ final class DeskCraftClientSession: ObservableObject {
         }
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) {
+    private func receiveLoop(task: URLSessionWebSocketTask, sid: UUID) {
         task.receive { [weak self] result in
             guard let self else { return }
             switch result {
@@ -608,13 +619,17 @@ final class DeskCraftClientSession: ObservableObject {
                 case .string(let text):
                     if let data = text.data(using: .utf8),
                        let env = try? JSONDecoder().decode(ControlEnvelope.self, from: data) {
-                        Task { @MainActor in self.handleControl(env) }
+                        Task { @MainActor in
+                            guard self.sessionId == sid else { return }
+                            self.handleControl(env)
+                        }
                     }
                 case .data(let data):
                     if let pkt = BinaryVideoPacket.decode(data) {
                         let byteCount = data.count
                         self.decoder.decode(packet: pkt) { cg in
                             Task { @MainActor in
+                                guard self.sessionId == sid else { return }
                                 self.currentFrame = cg
                                 self.frameCounter += 1
                                 self.byteCounter += byteCount
@@ -624,10 +639,13 @@ final class DeskCraftClientSession: ObservableObject {
                 @unknown default:
                     break
                 }
-                Task { @MainActor in self.receiveLoop(task: task) }
+                Task { @MainActor in
+                    guard self.sessionId == sid else { return }
+                    self.receiveLoop(task: task, sid: sid)
+                }
             case .failure(let err):
                 Task { @MainActor in
-                    if self.wsTask === task {
+                    if self.sessionId == sid {
                         self.statusText = "连接已断开：\(err.localizedDescription)"
                         self.disconnect()
                     }
@@ -650,7 +668,9 @@ final class DeskCraftClientSession: ObservableObject {
         case "pong":
             if let ts = env.ts {
                 let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-                liveRTTMs = Int(max(1, Int64(nowMs) - Int64(ts)))
+                if nowMs >= ts {
+                    liveRTTMs = Int(min(99_999, max(1, nowMs - ts)))
+                }
             }
         case "clipboard_sync":
             if let txt = env.text {

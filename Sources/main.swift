@@ -41,6 +41,8 @@ final class DeskCraftStore: ObservableObject {
     private let clipboard = ClipboardSyncManager()
     private let lanBrowser = LANPeerBrowser()
     private var toastId = UUID()
+    private var failedAuthAttempts: Int = 0
+    private var authLockoutUntil: Date = .distantPast
 
     init() {
         self.hostPin = Self.generateRandomPin()
@@ -69,6 +71,13 @@ final class DeskCraftStore: ObservableObject {
         }
         server.onControlMessage = { [weak self] peer, env in
             Task { @MainActor in self?.handleHostControl(from: peer, env: env) }
+        }
+        server.onListenerFailed = { [weak self] errMsg in
+            Task { @MainActor in
+                self?.hostStatusMessage = "端口 \(self?.hostPort ?? 17900) 监听失败（可能已被占用）：\(errMsg)"
+                self?.stopHosting()
+                self?.toast("❌ 端口监听失败：\(errMsg)")
+            }
         }
 
         clipboard.onLocalClipboardChanged = { [weak self] text in
@@ -190,11 +199,29 @@ final class DeskCraftStore: ObservableObject {
         }
     }
 
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
     private func handleHostControl(from peer: HostPeerConnection, env: ControlEnvelope) {
         switch env.type {
         case "auth":
+            guard !peer.isAuthenticated else { return }
+            let now = Date()
+            if now < authLockoutUntil {
+                let waitSec = max(1, Int(authLockoutUntil.timeIntervalSince(now)))
+                peer.sendControl(ControlEnvelope(type: "auth_fail", ok: false, message: "失败次数过多，请 \(waitSec) 秒后再试"))
+                peer.close()
+                return
+            }
             let supplied = (env.pin ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if supplied == hostPin {
+            if Self.constantTimeEqual(supplied, hostPin) {
+                failedAuthAttempts = 0
                 peer.isAuthenticated = true
                 peer.clientName = env.clientName ?? "Client"
                 server.notifyAuthChanged()
@@ -213,16 +240,26 @@ final class DeskCraftStore: ObservableObject {
                 capture.forceKeyframe()
                 if hostConfig.clipboardSync {
                     let curClip = clipboard.currentLocalText()
-                    if !curClip.isEmpty {
+                    if !curClip.isEmpty && curClip.utf8.count <= 1_048_576 {
                         peer.sendControl(ControlEnvelope(type: "clipboard_sync", text: curClip))
                     }
                 }
             } else {
+                failedAuthAttempts += 1
+                if failedAuthAttempts >= 5 {
+                    authLockoutUntil = now.addingTimeInterval(30)
+                    failedAuthAttempts = 0
+                }
                 peer.sendControl(ControlEnvelope(type: "auth_fail", ok: false, message: "访问码不正确，请核对主机上的 6 位 PIN"))
+                peer.close()
             }
 
         case "stream_config":
-            guard peer.isAuthenticated, let cfg = env.config else { return }
+            guard peer.isAuthenticated, var cfg = env.config else { return }
+            cfg.fps = min(60, max(5, cfg.fps))
+            cfg.maxBitrateMbps = min(30.0, max(1.0, cfg.maxBitrateMbps))
+            cfg.jpegQuality = min(0.95, max(0.3, cfg.jpegQuality))
+            cfg.displayIndex = min(max(0, cfg.displayIndex), max(0, localDisplays.count - 1))
             hostConfig = cfg
             clipboard.isEnabled = cfg.clipboardSync
             Task { await capture.updateConfigLive(cfg) }
@@ -255,11 +292,12 @@ final class DeskCraftStore: ObservableObject {
             )
 
         case "clipboard_sync":
-            guard peer.isAuthenticated, hostConfig.clipboardSync, let txt = env.text else { return }
+            guard peer.isAuthenticated, hostConfig.clipboardSync, let txt = env.text, txt.utf8.count <= 1_048_576 else { return }
             clipboard.applyRemoteText(txt)
             server.broadcastControl(ControlEnvelope(type: "clipboard_sync", text: txt), excluding: peer.id)
 
         case "ping":
+            guard peer.isAuthenticated else { return }
             peer.sendControl(ControlEnvelope(type: "pong", ts: env.ts))
 
         default:
@@ -455,6 +493,24 @@ final class InteractiveRemoteCanvas: NSView {
         let mult: Double = event.hasPreciseScrollingDeltas ? 1.0 : 20.0
         onScroll?(Double(event.scrollingDeltaX) * mult, Double(event.scrollingDeltaY) * mult)
     }
+    private var lastModifierFlags: NSEvent.ModifierFlags = []
+
+    override func flagsChanged(with event: NSEvent) {
+        let m = event.modifierFlags
+        let vk = Int(event.keyCode)
+        let isDown: Bool
+        switch vk {
+        case 56, 60: isDown = m.contains(.shift)
+        case 59, 62: isDown = m.contains(.control)
+        case 58, 61: isDown = m.contains(.option)
+        case 55, 54: isDown = m.contains(.command)
+        case 57: isDown = m.contains(.capsLock)
+        default: isDown = m.rawValue > lastModifierFlags.rawValue
+        }
+        lastModifierFlags = m
+        onKey?(vk, nil, RemoteInputInjector.macVKToJSCode(vk), isDown, m.contains(.shift), m.contains(.control), m.contains(.option), m.contains(.command))
+    }
+
     override func keyDown(with event: NSEvent) {
         let m = event.modifierFlags
         let vk = Int(event.keyCode)
@@ -1150,13 +1206,25 @@ enum DeskCraftEntry {
 
         // 2. WebSocket RFC 6455 accept key & frame codec test (official RFC 6455 vector)
         let accept = WebSocketCodec.acceptKey(for: "dGhlIHNhbXBsZSBub25jZQ==")
-        assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 accept key mismatch: \(accept)")
+        guard accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" else {
+            fputs("FAIL: RFC 6455 accept key mismatch: \(accept)\n", stderr)
+            exit(1)
+        }
         var wsBuf = WebSocketCodec.encodeFrame(opcode: 0x1, payload: Data("hello".utf8))
         if case .frame(let popped) = WebSocketCodec.popFrame(from: &wsBuf) {
-            assert(popped.fin && popped.opcode == 0x1 && popped.payload == Data("hello".utf8) && wsBuf.isEmpty)
+            guard popped.fin && popped.opcode == 0x1 && popped.payload == Data("hello".utf8) && wsBuf.isEmpty else {
+                fputs("FAIL: ws frame fields mismatch\n", stderr); exit(1)
+            }
         } else {
             fputs("FAIL: ws popFrame\n", stderr)
             exit(1)
+        }
+        // Control frame > 125 bytes must be rejected
+        var badPing = WebSocketCodec.encodeFrame(opcode: 0x9, payload: Data(repeating: 0x41, count: 126))
+        if case .protocolError = WebSocketCodec.popFrame(from: &badPing) {
+            // expected
+        } else {
+            fputs("FAIL: oversized ping not rejected\n", stderr); exit(1)
         }
 
         // 3. Real VideoToolbox H.264 hardware encoding test on a synthetic 640x360 pixel buffer
@@ -1172,20 +1240,20 @@ enum DeskCraftEntry {
         enc.configure(width: 640, height: 360, fps: 30, maxBitrateMbps: 4.0)
         var pb: CVPixelBuffer?
         let status = CVPixelBufferCreate(kCFAllocatorDefault, 640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb)
-        assert(status == kCVReturnSuccess && pb != nil)
-        enc.encode(pixelBuffer: pb!, pts: CMTime(value: 1, timescale: 30))
+        guard status == kCVReturnSuccess, let pixelBuf = pb else { fputs("FAIL: pixelbuffer\n", stderr); exit(1) }
+        enc.encode(pixelBuffer: pixelBuf, pts: CMTime(value: 1, timescale: 30))
         _ = sema.wait(timeout: .now() + 3.0)
         enc.flushAndInvalidate()
-        assert(gotH264Packet, "VideoToolbox H.264 hardware encoder did not emit keyframe")
+        guard gotH264Packet else { fputs("FAIL: VideoToolbox H.264 hardware encoder did not emit keyframe\n", stderr); exit(1) }
 
         // 4. Resolution preset math & JSON control round-trip
         let (tw, th) = ResolutionPreset.p720.targetSize(for: 2560, sourceHeight: 1440)
-        assert(tw == 1280 && th == 720)
+        guard tw == 1280 && th == 720 else { fputs("FAIL: res math\n", stderr); exit(1) }
         let env = ControlEnvelope(type: "clipboard_sync", text: "DeskCraft Clipboard Test")
         let envData = try! JSONEncoder().encode(env)
         let envBack = try! JSONDecoder().decode(ControlEnvelope.self, from: envData)
-        assert(envBack.text == "DeskCraft Clipboard Test")
+        guard envBack.text == "DeskCraft Clipboard Test" else { fputs("FAIL: clipboard json\n", stderr); exit(1) }
 
-        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
+        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
     }
 }
