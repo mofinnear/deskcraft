@@ -698,6 +698,7 @@ struct DeskCraftRootView: View {
     @ObservedObject var client: DeskCraftClientSession
 
     @State private var showSettingsSheet: Bool = false
+    @State private var showHelpSheet: Bool = false
     @State private var showManualInput: Bool = false
     @State private var showAdvancedQuality: Bool = false
     @State private var showGeekAddresses: Bool = false
@@ -755,6 +756,9 @@ struct DeskCraftRootView: View {
         .sheet(isPresented: $showSettingsSheet) {
             settingsSheetView
         }
+        .sheet(isPresented: $showHelpSheet) {
+            helpSheetView
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             store.refreshNetworkAndPermissions()
         }
@@ -808,6 +812,21 @@ struct DeskCraftRootView: View {
                 .padding(.vertical, 5)
                 .background(bgElevated.opacity(0.75))
                 .clipShape(Capsule())
+
+                Button {
+                    showHelpSheet = true
+                } label: {
+                    Image(systemName: "questionmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.82))
+                        .frame(width: 30, height: 30)
+                        .background(bgElevated.opacity(0.75))
+                        .overlay(Circle().stroke(strokeSubtle, lineWidth: 1))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("常见问题")
+                .accessibilityLabel("常见问题")
 
                 Button {
                     store.refreshNetworkAndPermissions()
@@ -1228,6 +1247,88 @@ struct DeskCraftRootView: View {
     }
 
     // MARK: Settings Sheet (.sheet)
+    // MARK: Help Sheet (?)
+    private var helpSheetView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle.fill").foregroundColor(accent)
+                    Text("常见问题与小贴士")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                Spacer()
+                Button("知道了") { showHelpSheet = false }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(bgChrome)
+
+            Rectangle().fill(strokeSubtle).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    helpCard(
+                        icon: "keyboard",
+                        title: "打字突然变成组合键（如按 U 变 Command+U）？",
+                        body: "DeskCraft 已内置防卡键保护：切窗、失焦、关闭程序或断线都会自动松开 Ctrl / Command / Alt / Shift。若偶发异常，轻按一下 Ctrl 键即可瞬间恢复。"
+                    )
+                    helpCard(
+                        icon: "wifi.exclamationmark",
+                        title: "连不上或画面卡顿怎么办？",
+                        body: "请确认两台电脑在同一局域网或都已登录 Tailscale。若开了梯子/代理导致绕路，点右上角「⚙️ 设置 → 一键配置 Clash 直连」即可恢复高速直连。"
+                    )
+                    helpCard(
+                        icon: "sparkles",
+                        title: "画面不够清晰或想更省流量？",
+                        body: "默认已开启「办公均衡 + 局部省流」（静止画面零流量）。在「⚙️ 设置」里可随时无感切换流畅优先或清晰优先。"
+                    )
+                    helpCard(
+                        icon: "power",
+                        title: "人不在家，电脑重启后怎么自动上线？",
+                        body: "在「⚙️ 设置」里打开「开机自动启动」即可。Mac 主机建议在系统设置中开启“断电后自动启动”并关闭文件保险箱。"
+                    )
+                }
+                .padding(20)
+            }
+        }
+        .frame(width: 480, height: 420)
+        .background(bgCanvas)
+        .preferredColorScheme(.dark)
+    }
+
+    private func helpCard(icon: String, title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(accent)
+                .frame(width: 24, height: 24)
+                .background(accent.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                Text(body)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.68))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(bgChrome)
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeSubtle, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     private var settingsSheetView: some View {
         let fullToken = ConnectionStringParser.buildSmartToken(
             lanIP: store.lanIP,
