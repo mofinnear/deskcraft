@@ -241,25 +241,35 @@ pub fn apply_clash_bypass(
             .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
     }
 
+    let file_name = merge_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Merge.yaml");
     let mut backup_path_str = None;
     if merge_exists {
-        let ts = SystemTime::now()
+        let (ts_secs, ts_nanos) = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let file_name = merge_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Merge.yaml");
-        let bak_name = format!("{file_name}.deskcraft-bak-{ts}");
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let bak_name = format!("{file_name}.deskcraft-bak-{ts_secs}-{ts_nanos:09}");
         let bak_path = merge_path.with_file_name(bak_name);
         fs::copy(&merge_path, &bak_path)
             .map_err(|e| format!("备份 {} 到 {} 失败: {e}", merge_path.display(), bak_path.display()))?;
         backup_path_str = Some(bak_path.to_string_lossy().into_owned());
     }
 
-    fs::write(&merge_path, outcome.merged.as_bytes())
-        .map_err(|e| format!("写入 {} 失败: {e}", merge_path.display()))?;
+    let tmp_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".{file_name}.deskcraft-tmp.{}.{tmp_nanos}", std::process::id());
+    let tmp_path = merge_path.with_file_name(tmp_name);
+    fs::write(&tmp_path, outcome.merged.as_bytes())
+        .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, &merge_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("原子替换 {} 失败: {e}", merge_path.display()));
+    }
 
     let msg = match &backup_path_str {
         Some(bak) => format!(

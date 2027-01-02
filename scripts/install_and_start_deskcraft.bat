@@ -16,7 +16,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo [1/4] Installed DeskCraft v1.5.0 to %INSTALL_DIR%\deskcraft-agent.exe
+echo [1/4] Installed DeskCraft v1.5.1 to %INSTALL_DIR%\deskcraft-agent.exe
 
 net session >nul 2>&1
 if errorlevel 1 (
@@ -48,6 +48,6 @@ if /I "%~1"=="--autostart" (
 )
 
 echo.
-echo Starting DeskCraft Host Agent v1.5.0...
+echo Starting DeskCraft Host Agent v1.5.1...
 "%INSTALL_DIR%\deskcraft-agent.exe" --port 17900
 pause

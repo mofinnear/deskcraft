@@ -145,15 +145,14 @@ impl TrustStore {
             paired_at: now_unix_secs(),
         };
 
-        let snapshot = {
-            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|r| r.device_id != did);
-            guard.push(record);
-            guard.clone()
-        };
+        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.clone();
+        next.retain(|r| r.device_id != did);
+        next.push(record);
         if let Some(ref p) = self.path {
-            save_records_to_disk(p, &snapshot)?;
+            save_records_to_disk(p, &next)?;
         }
+        *guard = next;
         Ok(token)
     }
 
@@ -176,15 +175,13 @@ impl TrustStore {
         if did.is_empty() {
             return false;
         }
-        let (removed, snapshot) = {
-            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.len();
-            guard.retain(|r| r.device_id != did);
-            (guard.len() < before, guard.clone())
-        };
+        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|r| r.device_id != did);
+        let removed = guard.len() < before;
         if removed {
             if let Some(ref p) = self.path {
-                let _ = save_records_to_disk(p, &snapshot);
+                let _ = save_records_to_disk(p, &guard);
             }
         }
         removed
@@ -201,11 +198,20 @@ fn save_records_to_disk(path: &Path, records: &[TrustedDeviceRecord]) -> Result<
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     let json = serde_json::to_string_pretty(records).map_err(|e| format!("serialize failed: {e}"))?;
-    let tmp_path = path.with_extension("json.tmp");
+    let rand_suffix: u64 = rand::thread_rng().next_u64();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("trusted_devices.json");
+    let tmp_path = path.with_file_name(format!(
+        "{file_name}.tmp.{}.{:016x}",
+        std::process::id(),
+        rand_suffix
+    ));
     fs::write(&tmp_path, &json).map_err(|e| format!("write tmp failed: {e}"))?;
-    if fs::rename(&tmp_path, path).is_err() {
-        fs::write(path, &json).map_err(|e| format!("write fallback failed: {e}"))?;
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename tmp failed: {rename_err}"));
     }
     Ok(())
 }

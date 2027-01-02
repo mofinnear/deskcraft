@@ -242,7 +242,6 @@ final class H264HardwareDecoder: @unchecked Sendable {
             needCb?()
             return
         }
-        lock.unlock()
 
         var blockBuffer: CMBlockBuffer?
         let count = avccData.count
@@ -257,7 +256,10 @@ final class H264HardwareDecoder: @unchecked Sendable {
             flags: 0,
             blockBufferOut: &blockBuffer
         )
-        guard createStatus == noErr, let bb = blockBuffer else { return }
+        guard createStatus == noErr, let bb = blockBuffer else {
+            lock.unlock()
+            return
+        }
         avccData.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
                 CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: count)
@@ -277,7 +279,10 @@ final class H264HardwareDecoder: @unchecked Sendable {
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
         )
-        guard sbStatus == noErr, let sb = sampleBuffer else { return }
+        guard sbStatus == noErr, let sb = sampleBuffer else {
+            lock.unlock()
+            return
+        }
 
         VTDecompressionSessionDecodeFrame(
             sess,
@@ -291,6 +296,7 @@ final class H264HardwareDecoder: @unchecked Sendable {
                 onFrame(cg)
             }
         }
+        lock.unlock()
     }
 
     private func setupSessionLocked(sps: Data, pps: Data) {
@@ -345,11 +351,11 @@ final class H264HardwareDecoder: @unchecked Sendable {
         formatDesc = nil
         lastSPS = nil
         lastPPS = nil
-        lock.unlock()
         if let s = old {
             VTDecompressionSessionWaitForAsynchronousFrames(s)
             VTDecompressionSessionInvalidate(s)
         }
+        lock.unlock()
     }
 }
 

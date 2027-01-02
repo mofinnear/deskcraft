@@ -1281,8 +1281,10 @@ enum WebClientHTML {
     if (MODIFIER_CODES.has(ev.code)) {
       pressedModifiers.delete(ev.code);
     }
-    if (!authed || activePopover) return;
-    ev.preventDefault();
+    if (!authed) return;
+    if (!activePopover) {
+      ev.preventDefault();
+    }
     sendCtrl({
       type: 'input_key', isDown: false, key: ev.key, code: ev.code,
       shift: ev.shiftKey, ctrl: ev.ctrlKey, alt: ev.altKey, meta: ev.metaKey

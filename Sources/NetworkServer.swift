@@ -656,6 +656,7 @@ final class HostPeerConnection: @unchecked Sendable {
     private let stateLock = NSLock()
     private var _isWebSocket = false
     private var _isAuthenticated = false
+    private var _deviceId = ""
     private var didDisconnect = false
     var clientName: String = "Client"
     private var rxBuffer = Data()
@@ -672,6 +673,10 @@ final class HostPeerConnection: @unchecked Sendable {
     var isAuthenticated: Bool {
         get { stateLock.withLock { _isAuthenticated } }
         set { stateLock.withLock { _isAuthenticated = newValue } }
+    }
+    var deviceId: String {
+        get { stateLock.withLock { _deviceId } }
+        set { stateLock.withLock { _deviceId = newValue } }
     }
 
     var onControlMessage: ((HostPeerConnection, ControlEnvelope) -> Void)?
@@ -839,6 +844,17 @@ final class HostPeerConnection: @unchecked Sendable {
         connection.send(content: frame, completion: .contentProcessed { _ in })
     }
 
+    func sendControlAndClose(_ env: ControlEnvelope) {
+        guard isWebSocket, let data = try? JSONEncoder().encode(env) else {
+            close()
+            return
+        }
+        let frame = WebSocketCodec.encodeFrame(opcode: 0x1, payload: data)
+        connection.send(content: frame, completion: .contentProcessed { [weak self] _ in
+            self?.close()
+        })
+    }
+
     /// Backpressure-aware video frame sender: drops stale delta frames if client link is congested!
     func sendVideoFrame(_ packetData: Data, isKeyframe: Bool) {
         guard isWebSocket && isAuthenticated else { return }
@@ -944,12 +960,11 @@ final class TrustedDeviceStore: @unchecked Sendable {
             tokenHash: Self.sha256Hex(token),
             pairedAt: UInt64(max(0, Date().timeIntervalSince1970))
         )
-        let snapshot: [TrustedDeviceRecord] = lock.withLock {
+        lock.withLock {
             records.removeAll { $0.deviceId == did }
             records.append(record)
-            return records
+            Self.saveToDisk(storageURL, records: records)
         }
-        Self.saveToDisk(storageURL, records: snapshot)
         return token
     }
 
@@ -963,15 +978,15 @@ final class TrustedDeviceStore: @unchecked Sendable {
     func revoke(deviceId: String) -> Bool {
         let did = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !did.isEmpty else { return false }
-        let result: (Bool, [TrustedDeviceRecord]) = lock.withLock {
+        return lock.withLock {
             let before = records.count
             records.removeAll { $0.deviceId == did }
-            return (records.count < before, records)
+            let removed = records.count < before
+            if removed {
+                Self.saveToDisk(storageURL, records: records)
+            }
+            return removed
         }
-        if result.0 {
-            Self.saveToDisk(storageURL, records: result.1)
-        }
-        return result.0
     }
 
     private static func loadFromDisk(_ url: URL?) -> [TrustedDeviceRecord] {
@@ -1088,6 +1103,27 @@ final class DeskCraftHostServer: @unchecked Sendable {
         for p in active {
             p.sendControl(env)
         }
+    }
+
+    @discardableResult
+    func disconnectPeers(withDeviceId deviceId: String) -> Int {
+        let did = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !did.isEmpty else { return 0 }
+        peerLock.lock()
+        let matched = peers.values.filter { $0.isAuthenticated && $0.deviceId == did }
+        peerLock.unlock()
+        guard !matched.isEmpty else { return 0 }
+        for p in matched {
+            p.isAuthenticated = false
+            p.sendControlAndClose(ControlEnvelope(
+                type: "auth_fail",
+                ok: false,
+                message: "该设备已被主机取消信任"
+            ))
+        }
+        notifyAuthChanged()
+        RemoteInputInjector.releaseAllModifiers()
+        return matched.count
     }
 }
 

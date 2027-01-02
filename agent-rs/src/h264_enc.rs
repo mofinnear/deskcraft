@@ -197,12 +197,15 @@ impl H264SoftwareEncoder {
             .skip_frames(true);
 
         match Encoder::with_api_config(OpenH264API::from_source(), cfg) {
-            Ok(enc) => {
+            Ok(mut enc) => {
+                enc.force_intra_frame();
                 self.encoder = Some(enc);
                 self.width = w;
                 self.height = h;
                 self.fps = f;
                 self.bitrate_bps = bps;
+                self.last_sps.clear();
+                self.last_pps.clear();
                 true
             }
             Err(_) => {
@@ -279,6 +282,9 @@ impl H264SoftwareEncoder {
             payload.extend_from_slice(&self.last_pps);
             payload.extend_from_slice(&avcc);
             Some(encode_video_packet(FRAME_TYPE_H264_KEY, width, height, ts_ms, &payload))
+        } else if self.last_sps.is_empty() || self.last_pps.is_empty() {
+            self.force_intra();
+            None
         } else {
             Some(encode_video_packet(FRAME_TYPE_H264_DELTA, width, height, ts_ms, &avcc))
         }

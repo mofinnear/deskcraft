@@ -16,7 +16,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, State,
     },
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     routing::{get, post},
     Json, Router,
@@ -211,6 +211,7 @@ struct SharedState {
     monitor_rects: RwLock<Vec<CachedMonitorRect>>,
     video_tx: broadcast::Sender<Arc<Vec<u8>>>,
     ctrl_tx: broadcast::Sender<String>,
+    revoke_tx: broadcast::Sender<String>,
     input_tx: std_mpsc::Sender<InputCommand>,
     clip_tx: std_mpsc::SyncSender<ClipboardCommand>,
     active_clients: AtomicUsize,
@@ -838,11 +839,67 @@ async fn health_handler(State(state): State<Arc<SharedState>>) -> Json<HealthRes
     })
 }
 
+fn is_safe_local_request(addr: SocketAddr, headers: &HeaderMap) -> bool {
+    if !addr.ip().is_loopback() {
+        return false;
+    }
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin_val.to_str() else {
+        return false;
+    };
+    let origin = origin.trim();
+    let rest = if let Some(r) = origin.strip_prefix("http://") {
+        r
+    } else if let Some(r) = origin.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+    {
+        return false;
+    }
+    let host = if rest.starts_with('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[end_bracket + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        &rest[..=end_bracket]
+    } else {
+        match rest.split_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                h
+            }
+            None => rest,
+        }
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
 async fn local_info_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let detected = detect_addresses();
@@ -885,9 +942,10 @@ async fn local_info_handler(
 
 async fn local_fix_clash_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let dry_run = if body.is_empty() {
@@ -909,9 +967,10 @@ async fn local_fix_clash_handler(
 
 async fn local_focus_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let focused = state.trigger_focus();
@@ -920,9 +979,10 @@ async fn local_focus_handler(
 
 async fn local_pin_refresh_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let new_pin = format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999));
@@ -932,9 +992,10 @@ async fn local_pin_refresh_handler(
 
 async fn local_trusted_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     Json(state.trust_store.list()).into_response()
@@ -942,13 +1003,17 @@ async fn local_trusted_handler(
 
 async fn local_trusted_revoke_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
     Json(req): Json<RevokeTrustedRequest>,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let revoked = state.trust_store.revoke(&req.device_id);
+    if revoked {
+        let _ = state.revoke_tx.send(req.device_id.trim().to_string());
+    }
     Json(serde_json::json!({
         "ok": true,
         "revoked": revoked,
@@ -959,10 +1024,11 @@ async fn local_trusted_revoke_handler(
 
 async fn local_config_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
     Json(mut cfg): Json<StreamQualityConfig>,
 ) -> impl IntoResponse {
-    if !addr.ip().is_loopback() {
+    if !is_safe_local_request(addr, &headers) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     if cfg.codec != "jpeg" {
@@ -995,8 +1061,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<SharedState>>)
 async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut authed = false;
+    let mut paired_device_id: Option<String> = None;
     let mut video_rx = state.video_tx.subscribe();
     let mut ctrl_rx = state.ctrl_tx.subscribe();
+    let mut revoke_rx = state.revoke_tx.subscribe();
 
     loop {
         tokio::select! {
@@ -1026,6 +1094,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 && state.trust_store.verify(&device_id, &supplied_token)
                             {
                                 authed = true;
+                                paired_device_id = Some(device_id.clone());
                                 state.active_clients.fetch_add(1, Ordering::Relaxed);
                                 let cfg = state.config.read().await.clone();
                                 let displays = state.displays.read().await.clone();
@@ -1088,6 +1157,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                     guard.1 = None;
                                 }
                                 authed = true;
+                                if !device_id.is_empty() {
+                                    paired_device_id = Some(device_id.clone());
+                                }
                                 state.active_clients.fetch_add(1, Ordering::Relaxed);
                                 let mut issued_token: Option<String> = None;
                                 let mut trusted_paired: Option<bool> = None;
@@ -1230,6 +1302,34 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                     if tokio::time::timeout(Duration::from_secs(10), sender.send(Message::Text(txt))).await.is_err() {
                         break;
                     }
+                }
+            }
+            revoked_id = revoke_rx.recv(), if authed => {
+                match revoked_id {
+                    Ok(did) if paired_device_id.as_deref() == Some(did.as_str()) => {
+                        let reply = ControlEnvelope {
+                            msg_type: "auth_fail".into(),
+                            ok: Some(false),
+                            message: Some("该设备已被主机取消信任".into()),
+                            ..Default::default()
+                        };
+                        if let Ok(j) = serde_json::to_string(&reply) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                sender.send(Message::Text(j)),
+                            )
+                            .await;
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            sender.send(Message::Close(None)),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                    _ => {}
                 }
             }
         }
@@ -1405,6 +1505,7 @@ fn main() {
 
     let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(4);
     let (ctrl_tx, _) = broadcast::channel::<String>(32);
+    let (revoke_tx, _) = broadcast::channel::<String>(32);
     let input_tx = spawn_input_worker();
     let (clip_tx, clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(32);
 
@@ -1417,6 +1518,7 @@ fn main() {
         monitor_rects: RwLock::new(vec![CachedMonitorRect { x: 0, y: 0, width: 1920, height: 1080 }]),
         video_tx,
         ctrl_tx,
+        revoke_tx,
         input_tx,
         clip_tx,
         active_clients: AtomicUsize::new(0),
@@ -1756,6 +1858,7 @@ mod addr_tests {
     async fn test_local_focus_handler_loopback_and_remote_rejection() {
         let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(1);
         let (ctrl_tx, _) = broadcast::channel::<String>(1);
+        let (revoke_tx, _) = broadcast::channel::<String>(8);
         let (input_tx, _input_rx) = std_mpsc::channel::<InputCommand>();
         let (clip_tx, _clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(1);
 
@@ -1771,6 +1874,7 @@ mod addr_tests {
             monitor_rects: RwLock::new(Vec::new()),
             video_tx,
             ctrl_tx,
+            revoke_tx,
             input_tx,
             clip_tx,
             active_clients: AtomicUsize::new(0),
@@ -1787,14 +1891,14 @@ mod addr_tests {
         });
 
         let remote_addr: SocketAddr = "192.168.1.50:55555".parse().unwrap();
-        let remote_resp = local_focus_handler(ConnectInfo(remote_addr), State(state.clone()))
+        let remote_resp = local_focus_handler(ConnectInfo(remote_addr), HeaderMap::new(), State(state.clone()))
             .await
             .into_response();
         assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
         assert!(!triggered.load(Ordering::SeqCst));
 
         let local_addr: SocketAddr = "127.0.0.1:55555".parse().unwrap();
-        let local_resp = local_focus_handler(ConnectInfo(local_addr), State(state.clone()))
+        let local_resp = local_focus_handler(ConnectInfo(local_addr), HeaderMap::new(), State(state.clone()))
             .await
             .into_response();
         assert_eq!(local_resp.status(), StatusCode::OK);
@@ -1805,6 +1909,7 @@ mod addr_tests {
     async fn test_local_trusted_handlers_loopback_and_revoke() {
         let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(1);
         let (ctrl_tx, _) = broadcast::channel::<String>(1);
+        let (revoke_tx, mut revoke_rx) = broadcast::channel::<String>(8);
         let (input_tx, _input_rx) = std_mpsc::channel::<InputCommand>();
         let (clip_tx, _clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(1);
 
@@ -1821,6 +1926,7 @@ mod addr_tests {
             monitor_rects: RwLock::new(Vec::new()),
             video_tx,
             ctrl_tx,
+            revoke_tx,
             input_tx,
             clip_tx,
             active_clients: AtomicUsize::new(0),
@@ -1834,19 +1940,20 @@ mod addr_tests {
         });
 
         let remote_addr: SocketAddr = "10.0.0.5:44444".parse().unwrap();
-        let remote_list = local_trusted_handler(ConnectInfo(remote_addr), State(state.clone()))
+        let remote_list = local_trusted_handler(ConnectInfo(remote_addr), HeaderMap::new(), State(state.clone()))
             .await
             .into_response();
         assert_eq!(remote_list.status(), StatusCode::FORBIDDEN);
 
         let local_addr: SocketAddr = "127.0.0.1:44444".parse().unwrap();
-        let local_list = local_trusted_handler(ConnectInfo(local_addr), State(state.clone()))
+        let local_list = local_trusted_handler(ConnectInfo(local_addr), HeaderMap::new(), State(state.clone()))
             .await
             .into_response();
         assert_eq!(local_list.status(), StatusCode::OK);
 
         let revoke_resp = local_trusted_revoke_handler(
             ConnectInfo(local_addr),
+            HeaderMap::new(),
             State(state.clone()),
             Json(RevokeTrustedRequest { device_id: "dev-01".into() }),
         )
@@ -1854,5 +1961,154 @@ mod addr_tests {
         .into_response();
         assert_eq!(revoke_resp.status(), StatusCode::OK);
         assert!(!state.trust_store.verify("dev-01", &tok));
+        assert_eq!(revoke_rx.try_recv().ok().as_deref(), Some("dev-01"));
+    }
+
+    #[tokio::test]
+    async fn test_local_api_rejects_cross_origin_csrf() {
+        let (video_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(1);
+        let (ctrl_tx, _) = broadcast::channel::<String>(1);
+        let (revoke_tx, _) = broadcast::channel::<String>(8);
+        let (input_tx, _input_rx) = std_mpsc::channel::<InputCommand>();
+        let (clip_tx, _clip_rx) = std_mpsc::sync_channel::<ClipboardCommand>(1);
+
+        let store = TrustStore::load_at(None);
+        let tok = store.pair("dev-csrf", "Client").unwrap();
+
+        let state = Arc::new(SharedState {
+            pin: RwLock::new("123456".into()),
+            port: 17900,
+            host_name: "test-host".into(),
+            config: RwLock::new(StreamQualityConfig::default()),
+            displays: RwLock::new(Vec::new()),
+            monitor_rects: RwLock::new(Vec::new()),
+            video_tx,
+            ctrl_tx,
+            revoke_tx,
+            input_tx,
+            clip_tx,
+            active_clients: AtomicUsize::new(0),
+            force_keyframe: AtomicBool::new(false),
+            last_keyframe: RwLock::new(None),
+            clipboard_sync_enabled: AtomicBool::new(true),
+            auth_guard: Mutex::new((0, None)),
+            last_clipboard_norm: Mutex::new(String::new()),
+            focus_callback: Mutex::new(None),
+            trust_store: store,
+        });
+
+        let local_addr: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+        let ipv6_local: SocketAddr = "[::1]:51234".parse().unwrap();
+
+        // Cross-origin CSRF attempts must be rejected on loopback
+        for bad_origin in [
+            "https://evil.com",
+            "http://evil.com:17900",
+            "http://127.0.0.1.evil.com:17900",
+            "http://localhost.attacker.tld",
+            "http://evil.com@127.0.0.1:17900",
+            "null",
+        ] {
+            let mut bad_headers = HeaderMap::new();
+            bad_headers.insert(header::ORIGIN, bad_origin.parse().unwrap());
+            assert!(
+                !is_safe_local_request(local_addr, &bad_headers),
+                "should reject origin {bad_origin}"
+            );
+            assert_eq!(
+                local_info_handler(ConnectInfo(local_addr), bad_headers.clone(), State(state.clone()))
+                    .await
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                local_pin_refresh_handler(ConnectInfo(local_addr), bad_headers.clone(), State(state.clone()))
+                    .await
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                local_config_handler(
+                    ConnectInfo(local_addr),
+                    bad_headers.clone(),
+                    State(state.clone()),
+                    Json(StreamQualityConfig::default()),
+                )
+                .await
+                .into_response()
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                local_fix_clash_handler(
+                    ConnectInfo(local_addr),
+                    bad_headers.clone(),
+                    axum::body::Bytes::from_static(b"{\"dryRun\":true}"),
+                )
+                .await
+                .into_response()
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                local_focus_handler(ConnectInfo(local_addr), bad_headers.clone(), State(state.clone()))
+                    .await
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                local_trusted_handler(ConnectInfo(local_addr), bad_headers.clone(), State(state.clone()))
+                    .await
+                    .into_response()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                local_trusted_revoke_handler(
+                    ConnectInfo(local_addr),
+                    bad_headers,
+                    State(state.clone()),
+                    Json(RevokeTrustedRequest { device_id: "dev-csrf".into() }),
+                )
+                .await
+                .into_response()
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        // Trust must remain intact after rejected CSRF revoke attempts
+        assert!(state.trust_store.verify("dev-csrf", &tok));
+
+        // Same-origin loopback Origins and absent Origin (curl/native) must be allowed
+        for good_origin in [
+            "http://127.0.0.1:17900",
+            "https://127.0.0.1",
+            "http://localhost:17900",
+            "http://localhost",
+            "http://[::1]:17900",
+            "http://[::1]",
+        ] {
+            let mut ok_headers = HeaderMap::new();
+            ok_headers.insert(header::ORIGIN, good_origin.parse().unwrap());
+            assert!(
+                is_safe_local_request(local_addr, &ok_headers),
+                "should allow origin {good_origin}"
+            );
+            assert!(
+                is_safe_local_request(ipv6_local, &ok_headers),
+                "should allow origin {good_origin} on [::1]"
+            );
+        }
+        assert!(is_safe_local_request(local_addr, &HeaderMap::new()));
+        assert_eq!(
+            local_pin_refresh_handler(ConnectInfo(local_addr), HeaderMap::new(), State(state.clone()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::OK
+        );
     }
 }

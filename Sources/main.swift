@@ -299,6 +299,7 @@ final class DeskCraftStore: ObservableObject {
             if !suppliedDeviceId.isEmpty && !suppliedToken.isEmpty &&
                 trustedStore.verify(deviceId: suppliedDeviceId, trustToken: suppliedToken) {
                 peer.isAuthenticated = true
+                peer.deviceId = suppliedDeviceId
                 peer.clientName = clientLabel
                 server.notifyAuthChanged()
                 if let reqCfg = env.config, reqCfg.codec != hostConfig.codec {
@@ -335,6 +336,7 @@ final class DeskCraftStore: ObservableObject {
             if Self.constantTimeEqual(supplied, hostPin) {
                 failedAuthAttempts = 0
                 peer.isAuthenticated = true
+                peer.deviceId = suppliedDeviceId
                 peer.clientName = clientLabel
                 server.notifyAuthChanged()
                 if let reqCfg = env.config, reqCfg.codec != hostConfig.codec {
@@ -419,6 +421,10 @@ final class DeskCraftStore: ObservableObject {
             guard peer.isAuthenticated, hostConfig.clipboardSync, let txt = env.text, txt.utf8.count <= 1_048_576 else { return }
             clipboard.applyRemoteText(txt)
             server.broadcastControl(ControlEnvelope(type: "clipboard_sync", text: txt), excluding: peer.id)
+
+        case "request_keyframe":
+            guard peer.isAuthenticated else { return }
+            capture.forceKeyframe()
 
         case "ping":
             guard peer.isAuthenticated else { return }
@@ -553,8 +559,10 @@ final class DeskCraftStore: ObservableObject {
     }
 
     func revokeTrustedDevice(_ deviceId: String) {
-        if trustedStore.revoke(deviceId: deviceId) {
+        let did = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trustedStore.revoke(deviceId: did) {
             trustedDevices = trustedStore.list()
+            server.disconnectPeers(withDeviceId: did)
             toast("已取消对该设备的信任")
         }
     }
