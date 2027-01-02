@@ -1,6 +1,6 @@
 import Foundation
 
-let DESKCRAFT_VERSION = "1.5.1"
+let DESKCRAFT_VERSION = "1.5.2"
 let DESKCRAFT_DEFAULT_PORT: UInt16 = 17900
 let DESKCRAFT_FRAME_MAGIC: UInt8 = 0xDC
 
@@ -169,7 +169,7 @@ struct ControlEnvelope: Codable {
     // Mouse / Scroll (normalized 0.0 ... 1.0)
     var x: Double?
     var y: Double?
-    var button: Int?       // 0 = left, 1 = right, 2 = middle
+    var button: Int?       // 0 = left, 1 = middle, 2 = right
     var action: String?    // "move", "down", "up", "wheel"
     var deltaX: Double?
     var deltaY: Double?

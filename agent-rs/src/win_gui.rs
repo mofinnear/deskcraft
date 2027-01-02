@@ -116,7 +116,7 @@ pub fn run_windows_gui(local_url: String, state: Arc<SharedState>, start_hidden:
     if let Some(icon) = tray_icon_img {
         tray_builder = tray_builder.with_icon(icon);
     }
-    let tray_icon = tray_builder.build().ok();
+    let mut tray_icon = tray_builder.build().ok();
 
     let mut win_builder = WindowBuilder::new()
         .with_title("DeskCraft")
@@ -168,7 +168,7 @@ pub fn run_windows_gui(local_url: String, state: Arc<SharedState>, start_hidden:
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let _keep = (&tray_icon, &web_context);
+        let _keep = &web_context;
 
         match event {
             Event::WindowEvent {
@@ -201,11 +201,13 @@ pub fn run_windows_gui(local_url: String, state: Arc<SharedState>, start_hidden:
                     show_or_focus_window(&window_and_webview, &local_url);
                 } else if menu_ev.id() == &quit_id {
                     let _ = state.input_tx.send(InputCommand::ReleaseAllButtons);
+                    drop(tray_icon.take());
                     *control_flow = ControlFlow::Exit;
                 }
             }
             Event::LoopDestroyed => {
                 let _ = state.input_tx.send(InputCommand::ReleaseAllButtons);
+                drop(tray_icon.take());
             }
             _ => {}
         }

@@ -3,7 +3,31 @@ import CryptoKit
 import Foundation
 import Network
 
-// MARK: - Network Interface Helper (LAN IP + Tailscale 100.64.0.0/10 Detection)
+// MARK: - Network Interface Helper (LAN IP + Tailscale Detection)
+
+func friendlyNetworkError(_ error: Error) -> String {
+    let raw = error.localizedDescription
+    let lower = raw.lowercased()
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "连接超时，请确认对方电脑已开机并联网"
+    }
+    if lower.contains("reset by peer") || lower.contains("connection reset") || lower.contains("broken pipe") {
+        return "对方中断了连接，请稍后重试"
+    }
+    if lower.contains("could not connect") || lower.contains("refused") || lower.contains("connection refused") {
+        return "对方未开启共享服务"
+    }
+    if lower.contains("address already in use") || lower.contains("already in use") {
+        return "服务端口被占用"
+    }
+    if lower.contains("network is unreachable") || lower.contains("no route to host") || lower.contains("host is down") || lower.contains("offline") {
+        return "网络不可达，请确认处于同一局域网或已连接异地组网 (Tailscale)"
+    }
+    if lower.contains("hostname could not be found") || lower.contains("cannot find host") || lower.contains("nodename nor servname") {
+        return "找不到对方电脑地址，请检查连接口令或地址是否正确"
+    }
+    return raw
+}
 
 struct LocalNetworkAddresses {
     var lanIP: String?
@@ -254,7 +278,7 @@ enum ClashVergeFixer {
                     ok: false, status: "error", detectedProxy: detectedProxy, installed: true,
                     changed: false, alreadyConfigured: false, mergePath: mergeURL.path, backupPath: nil,
                     addedRouteExclude: [], addedPrependRules: [],
-                    message: "读取 Merge.yaml 失败：\(error.localizedDescription)"
+                    message: "读取代理扩展配置失败：\(error.localizedDescription)"
                 )
             }
         } else {
@@ -268,7 +292,7 @@ enum ClashVergeFixer {
                 ok: true, status: "already_configured", detectedProxy: detectedProxy, installed: true,
                 changed: false, alreadyConfigured: true, mergePath: mergeURL.path, backupPath: nil,
                 addedRouteExclude: [], addedPrependRules: [],
-                message: "Merge.yaml 已包含全部 DeskCraft/DropCraft 直连规则（无需重复修改）；若仍走代理请在 Clash Verge 重载配置或重开 TUN"
+                message: "Clash Verge 已包含全部 DeskCraft 直连规则（无需重复修改）；若仍走代理请在 Clash Verge 重载配置或重开代理模式"
             )
         }
 
@@ -298,9 +322,9 @@ enum ClashVergeFixer {
             let msg: String
             if let bak = backupPath {
                 let bakName = URL(fileURLWithPath: bak).lastPathComponent
-                msg = "已自动写入 Merge.yaml（原配置已备份为 \(bakName)）。请在 Clash Verge 重新启用/重载全局扩展配置或重启 TUN 生效。"
+                msg = "已自动写入 Clash 直连规则（原配置已备份为 \(bakName)）。请在 Clash Verge 重新启用/重载全局扩展配置或重启代理生效。"
             } else {
-                msg = "已创建 Merge.yaml 并写入直连规则。请在 Clash Verge 重载配置或重启 TUN 生效。"
+                msg = "已写入 Clash 直连规则。请在 Clash Verge 重载配置或重启代理生效。"
             }
             return ApplyResult(
                 ok: true, status: "applied", detectedProxy: detectedProxy, installed: true,
@@ -313,7 +337,7 @@ enum ClashVergeFixer {
                 ok: false, status: "error", detectedProxy: detectedProxy, installed: true,
                 changed: false, alreadyConfigured: false, mergePath: mergeURL.path, backupPath: nil,
                 addedRouteExclude: [], addedPrependRules: [],
-                message: "写入 Merge.yaml 失败：\(error.localizedDescription)"
+                message: "写入代理扩展配置失败：\(error.localizedDescription)"
             )
         }
     }
@@ -1031,7 +1055,7 @@ final class DeskCraftHostServer: @unchecked Sendable {
         l.service = NWListener.Service(name: serviceName, type: "_deskcraft._tcp")
         l.stateUpdateHandler = { [weak self] state in
             if case .failed(let err) = state {
-                self?.onListenerFailed?(err.localizedDescription)
+                self?.onListenerFailed?(friendlyNetworkError(err))
             }
         }
         l.newConnectionHandler = { [weak self] conn in
@@ -1455,7 +1479,7 @@ final class DeskCraftClientSession: ObservableObject {
                             self.statusText = "当前线路不可达，自动切换至 \(nextHost)…"
                             self.connectSingle(host: nextHost, port: self.pendingPort, pin: self.pendingPin, initialConfig: self.activeConfig)
                         } else {
-                            self.statusText = "连接已断开：\(err.localizedDescription)"
+                            self.statusText = "连接已断开：\(friendlyNetworkError(err))"
                             self.disconnect()
                         }
                     }

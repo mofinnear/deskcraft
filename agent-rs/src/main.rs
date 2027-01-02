@@ -32,6 +32,7 @@ use protocol::{
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     process::Command,
@@ -202,6 +203,41 @@ struct RevokeTrustedRequest {
 
 type FocusCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 
+type AuthGuardMap = Mutex<HashMap<IpAddr, (u32, Option<Instant>)>>;
+const MAX_AUTH_GUARD_ENTRIES: usize = 1024;
+const AUTH_MAX_FAILURES: u32 = 5;
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+
+fn auth_lockout_remaining(guard: &AuthGuardMap, ip: IpAddr, now: Instant) -> Option<Duration> {
+    let map = guard.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&ip)
+        .and_then(|(_, until)| until.and_then(|u| u.checked_duration_since(now)))
+}
+
+fn record_auth_success(guard: &AuthGuardMap, ip: IpAddr) {
+    let mut map = guard.lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&ip);
+}
+
+fn record_auth_failure(guard: &AuthGuardMap, ip: IpAddr, now: Instant) {
+    let mut map = guard.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_AUTH_GUARD_ENTRIES && !map.contains_key(&ip) {
+        map.retain(|_, (_, until)| matches!(until, Some(u) if *u > now));
+        if map.len() >= MAX_AUTH_GUARD_ENTRIES {
+            map.clear();
+        }
+    }
+    let entry = map.entry(ip).or_insert((0, None));
+    if matches!(entry.1, Some(u) if u <= now) {
+        *entry = (0, None);
+    }
+    entry.0 += 1;
+    if entry.0 >= AUTH_MAX_FAILURES {
+        entry.1 = Some(now + AUTH_LOCKOUT_DURATION);
+        entry.0 = 0;
+    }
+}
+
 struct SharedState {
     pin: RwLock<String>,
     port: u16,
@@ -218,7 +254,7 @@ struct SharedState {
     force_keyframe: AtomicBool,
     last_keyframe: RwLock<Option<Arc<Vec<u8>>>>,
     clipboard_sync_enabled: AtomicBool,
-    auth_guard: Mutex<(u32, Option<Instant>)>,
+    auth_guard: AuthGuardMap,
     last_clipboard_norm: Mutex<String>,
     focus_callback: Mutex<Option<FocusCallback>>,
     trust_store: TrustStore,
@@ -839,7 +875,7 @@ async fn health_handler(State(state): State<Arc<SharedState>>) -> Json<HealthRes
     })
 }
 
-fn is_safe_local_request(addr: SocketAddr, headers: &HeaderMap) -> bool {
+fn is_safe_local_request(addr: SocketAddr, headers: &HeaderMap, expected_port: u16) -> bool {
     if !addr.ip().is_loopback() {
         return false;
     }
@@ -850,10 +886,10 @@ fn is_safe_local_request(addr: SocketAddr, headers: &HeaderMap) -> bool {
         return false;
     };
     let origin = origin.trim();
-    let rest = if let Some(r) = origin.strip_prefix("http://") {
-        r
+    let (rest, default_port) = if let Some(r) = origin.strip_prefix("http://") {
+        (r, 80u16)
     } else if let Some(r) = origin.strip_prefix("https://") {
-        r
+        (r, 443u16)
     } else {
         return false;
     };
@@ -866,32 +902,43 @@ fn is_safe_local_request(addr: SocketAddr, headers: &HeaderMap) -> bool {
     {
         return false;
     }
-    let host = if rest.starts_with('[') {
+    let (host, port_opt) = if rest.starts_with('[') {
         let Some(end_bracket) = rest.find(']') else {
             return false;
         };
         let after = &rest[end_bracket + 1..];
-        if !after.is_empty() {
+        let port_opt = if !after.is_empty() {
             let Some(port_str) = after.strip_prefix(':') else {
                 return false;
             };
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return false;
             }
-        }
-        &rest[..=end_bracket]
+            let Ok(parsed) = port_str.parse::<u16>() else {
+                return false;
+            };
+            Some(parsed)
+        } else {
+            None
+        };
+        (&rest[..=end_bracket], port_opt)
     } else {
         match rest.split_once(':') {
             Some((h, port_str)) => {
                 if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                     return false;
                 }
-                h
+                let Ok(parsed) = port_str.parse::<u16>() else {
+                    return false;
+                };
+                (h, Some(parsed))
             }
-            None => rest,
+            None => (rest, None),
         }
     };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    let is_local_host =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+    is_local_host && port_opt.unwrap_or(default_port) == expected_port
 }
 
 async fn local_info_handler(
@@ -899,7 +946,7 @@ async fn local_info_handler(
     headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let detected = detect_addresses();
@@ -943,9 +990,10 @@ async fn local_info_handler(
 async fn local_fix_clash_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    State(state): State<Arc<SharedState>>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let dry_run = if body.is_empty() {
@@ -970,7 +1018,7 @@ async fn local_focus_handler(
     headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let focused = state.trigger_focus();
@@ -982,7 +1030,7 @@ async fn local_pin_refresh_handler(
     headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let new_pin = format!("{:06}", rand::thread_rng().gen_range(100_000..=999_999));
@@ -995,7 +1043,7 @@ async fn local_trusted_handler(
     headers: HeaderMap,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     Json(state.trust_store.list()).into_response()
@@ -1007,7 +1055,7 @@ async fn local_trusted_revoke_handler(
     State(state): State<Arc<SharedState>>,
     Json(req): Json<RevokeTrustedRequest>,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     let revoked = state.trust_store.revoke(&req.device_id);
@@ -1028,7 +1076,7 @@ async fn local_config_handler(
     State(state): State<Arc<SharedState>>,
     Json(mut cfg): Json<StreamQualityConfig>,
 ) -> impl IntoResponse {
-    if !is_safe_local_request(addr, &headers) {
+    if !is_safe_local_request(addr, &headers, state.port) {
         return (StatusCode::FORBIDDEN, "Localhost only").into_response();
     }
     if cfg.codec != "jpeg" {
@@ -1052,13 +1100,17 @@ async fn local_config_handler(
     Json(cfg).into_response()
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<SharedState>>) -> axum::response::Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<SharedState>>,
+) -> axum::response::Response {
     ws.max_message_size(2 * 1024 * 1024)
         .max_frame_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket(socket, state, addr.ip()))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
+async fn handle_socket(socket: WebSocket, state: Arc<SharedState>, client_ip: IpAddr) {
     let (mut sender, mut receiver) = socket.split();
     let mut authed = false;
     let mut paired_device_id: Option<String> = None;
@@ -1131,11 +1183,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                 continue;
                             }
 
-                            let locked_remaining = {
-                                let guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.1.and_then(|until| until.checked_duration_since(Instant::now()))
-                            };
-                            if let Some(rem) = locked_remaining {
+                            if let Some(rem) = auth_lockout_remaining(&state.auth_guard, client_ip, Instant::now()) {
                                 let reply = ControlEnvelope {
                                     msg_type: "auth_fail".into(),
                                     ok: Some(false),
@@ -1151,11 +1199,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                             let pin_trimmed = pin.trim();
                             let expected_pin = state.pin.read().await.clone();
                             if constant_time_eq(pin_trimmed, &expected_pin) {
-                                {
-                                    let mut guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.0 = 0;
-                                    guard.1 = None;
-                                }
+                                record_auth_success(&state.auth_guard, client_ip);
                                 authed = true;
                                 if !device_id.is_empty() {
                                     paired_device_id = Some(device_id.clone());
@@ -1203,14 +1247,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                                     }
                                 }
                             } else {
-                                {
-                                    let mut guard = state.auth_guard.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.0 += 1;
-                                    if guard.0 >= 5 {
-                                        guard.1 = Some(Instant::now() + Duration::from_secs(30));
-                                        guard.0 = 0;
-                                    }
-                                }
+                                record_auth_failure(&state.auth_guard, client_ip, Instant::now());
                                 let fail_msg = if !supplied_token.is_empty() && pin_trimmed.is_empty() {
                                     "对方已取消信任，请重新粘贴连接口令"
                                 } else {
@@ -1293,7 +1330,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<SharedState>) {
                             _ => break,
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        state.force_keyframe.store(true, Ordering::Relaxed);
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
@@ -1525,7 +1565,7 @@ fn main() {
         force_keyframe: AtomicBool::new(true),
         last_keyframe: RwLock::new(None),
         clipboard_sync_enabled: AtomicBool::new(true),
-        auth_guard: Mutex::new((0, None)),
+        auth_guard: Mutex::new(HashMap::new()),
         last_clipboard_norm: Mutex::new(String::new()),
         focus_callback: Mutex::new(None),
         trust_store: TrustStore::load_default(),
@@ -1881,7 +1921,7 @@ mod addr_tests {
             force_keyframe: AtomicBool::new(false),
             last_keyframe: RwLock::new(None),
             clipboard_sync_enabled: AtomicBool::new(true),
-            auth_guard: Mutex::new((0, None)),
+            auth_guard: Mutex::new(HashMap::new()),
             last_clipboard_norm: Mutex::new(String::new()),
             focus_callback: Mutex::new(Some(Arc::new(move || {
                 triggered_clone.store(true, Ordering::SeqCst);
@@ -1933,7 +1973,7 @@ mod addr_tests {
             force_keyframe: AtomicBool::new(false),
             last_keyframe: RwLock::new(None),
             clipboard_sync_enabled: AtomicBool::new(true),
-            auth_guard: Mutex::new((0, None)),
+            auth_guard: Mutex::new(HashMap::new()),
             last_clipboard_norm: Mutex::new(String::new()),
             focus_callback: Mutex::new(None),
             trust_store: store,
@@ -1991,7 +2031,7 @@ mod addr_tests {
             force_keyframe: AtomicBool::new(false),
             last_keyframe: RwLock::new(None),
             clipboard_sync_enabled: AtomicBool::new(true),
-            auth_guard: Mutex::new((0, None)),
+            auth_guard: Mutex::new(HashMap::new()),
             last_clipboard_norm: Mutex::new(String::new()),
             focus_callback: Mutex::new(None),
             trust_store: store,
@@ -2000,19 +2040,25 @@ mod addr_tests {
         let local_addr: SocketAddr = "127.0.0.1:51234".parse().unwrap();
         let ipv6_local: SocketAddr = "[::1]:51234".parse().unwrap();
 
-        // Cross-origin CSRF attempts must be rejected on loopback
+        // Cross-origin & same-host different-port CSRF attempts must be rejected on loopback
         for bad_origin in [
             "https://evil.com",
             "http://evil.com:17900",
             "http://127.0.0.1.evil.com:17900",
             "http://localhost.attacker.tld",
             "http://evil.com@127.0.0.1:17900",
+            "http://127.0.0.1:3000",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://localhost",
+            "https://127.0.0.1",
+            "http://[::1]",
             "null",
         ] {
             let mut bad_headers = HeaderMap::new();
             bad_headers.insert(header::ORIGIN, bad_origin.parse().unwrap());
             assert!(
-                !is_safe_local_request(local_addr, &bad_headers),
+                !is_safe_local_request(local_addr, &bad_headers, state.port),
                 "should reject origin {bad_origin}"
             );
             assert_eq!(
@@ -2045,6 +2091,7 @@ mod addr_tests {
                 local_fix_clash_handler(
                     ConnectInfo(local_addr),
                     bad_headers.clone(),
+                    State(state.clone()),
                     axum::body::Bytes::from_static(b"{\"dryRun\":true}"),
                 )
                 .await
@@ -2082,27 +2129,24 @@ mod addr_tests {
         // Trust must remain intact after rejected CSRF revoke attempts
         assert!(state.trust_store.verify("dev-csrf", &tok));
 
-        // Same-origin loopback Origins and absent Origin (curl/native) must be allowed
+        // Same-origin (host + exact port) loopback Origins and absent Origin (curl/native) must be allowed
         for good_origin in [
             "http://127.0.0.1:17900",
-            "https://127.0.0.1",
             "http://localhost:17900",
-            "http://localhost",
             "http://[::1]:17900",
-            "http://[::1]",
         ] {
             let mut ok_headers = HeaderMap::new();
             ok_headers.insert(header::ORIGIN, good_origin.parse().unwrap());
             assert!(
-                is_safe_local_request(local_addr, &ok_headers),
+                is_safe_local_request(local_addr, &ok_headers, state.port),
                 "should allow origin {good_origin}"
             );
             assert!(
-                is_safe_local_request(ipv6_local, &ok_headers),
+                is_safe_local_request(ipv6_local, &ok_headers, state.port),
                 "should allow origin {good_origin} on [::1]"
             );
         }
-        assert!(is_safe_local_request(local_addr, &HeaderMap::new()));
+        assert!(is_safe_local_request(local_addr, &HeaderMap::new(), state.port));
         assert_eq!(
             local_pin_refresh_handler(ConnectInfo(local_addr), HeaderMap::new(), State(state.clone()))
                 .await
@@ -2110,5 +2154,40 @@ mod addr_tests {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn test_auth_lockout_is_scoped_per_ip() {
+        let guard: AuthGuardMap = Mutex::new(HashMap::new());
+        let attacker: IpAddr = "192.168.1.99".parse().unwrap();
+        let legit: IpAddr = "192.168.1.10".parse().unwrap();
+        let t0 = Instant::now();
+
+        for _ in 0..4 {
+            record_auth_failure(&guard, attacker, t0);
+            assert!(auth_lockout_remaining(&guard, attacker, t0).is_none());
+        }
+        record_auth_failure(&guard, attacker, t0);
+        assert!(auth_lockout_remaining(&guard, attacker, t0).is_some());
+
+        // Legitimate client IP must not be locked out by attacker's failures
+        assert!(auth_lockout_remaining(&guard, legit, t0).is_none());
+        record_auth_failure(&guard, legit, t0);
+        assert!(auth_lockout_remaining(&guard, legit, t0).is_none());
+        record_auth_success(&guard, legit);
+        assert!(!guard.lock().unwrap().contains_key(&legit));
+
+        // Lockout expires after AUTH_LOCKOUT_DURATION and resets clean on next attempt
+        let t_after = t0 + AUTH_LOCKOUT_DURATION + Duration::from_secs(1);
+        assert!(auth_lockout_remaining(&guard, attacker, t_after).is_none());
+        record_auth_failure(&guard, attacker, t_after);
+        assert!(auth_lockout_remaining(&guard, attacker, t_after).is_none());
+
+        // Map stays bounded when exceeding MAX_AUTH_GUARD_ENTRIES
+        for i in 0..(MAX_AUTH_GUARD_ENTRIES + 50) {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8));
+            record_auth_failure(&guard, ip, t_after);
+        }
+        assert!(guard.lock().unwrap().len() <= MAX_AUTH_GUARD_ENTRIES);
     }
 }

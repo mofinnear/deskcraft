@@ -223,7 +223,7 @@ final class DeskCraftStore: ObservableObject {
         do {
             try server.start(port: hostPort, serviceName: hostName)
         } catch {
-            hostStatusMessage = "端口启动失败：\(error.localizedDescription)"
+            hostStatusMessage = "端口启动失败：\(friendlyNetworkError(error))"
             toast("❌ 端口 \(hostPort) 启动失败")
             return
         }
@@ -1532,7 +1532,7 @@ struct DeskCraftRootView: View {
                     helpCard(
                         icon: "wifi.exclamationmark",
                         title: "连不上或画面卡顿怎么办？",
-                        body: "请确认两台电脑在同一局域网或都已登录 Tailscale。若开了梯子/代理导致绕路，点右上角「⚙️ 设置 → 一键配置 Clash 直连」即可恢复高速直连。"
+                        body: "请确认两台电脑在同一局域网或都已开启异地组网 (Tailscale)。如果开了加速/代理软件导致连不上或绕路，点设置一键修复即可恢复高速直连。"
                     )
                     helpCard(
                         icon: "sparkles",
@@ -1820,10 +1820,10 @@ struct DeskCraftRootView: View {
                                 Image(systemName: store.hasTunProxy ? "bolt.shield.fill" : "checkmark.shield")
                                     .foregroundColor(store.hasTunProxy ? .orange : accent)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(store.hasTunProxy ? "检测到代理 / TUN 网卡" : "已启用自动绕过系统代理直连")
+                                    Text(store.hasTunProxy ? "检测到代理软件正在接管网络" : "已启用自动绕过系统代理直连")
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundColor(.white.opacity(0.9))
-                                    Text("若开了梯子仍连不上，可一键写入 Clash 直连规则")
+                                    Text("若开了代理软件导致连不上，可点设置一键修复直连")
                                         .font(.system(size: 10.5))
                                         .foregroundColor(.white.opacity(0.48))
                                 }
@@ -2344,6 +2344,18 @@ enum DeskCraftEntry {
             fputs("FAIL: TrustedDeviceStore pair/verify/revoke\n", stderr); exit(1)
         }
 
-        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, peer_sanitize=ok, clash_merge=ok, launch_plist=ok, modifier_sync=ok, trust_pair=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
+        // 11. Friendly network error translation self-test
+        let eTimeout = NSError(domain: NSURLErrorDomain, code: -1001, userInfo: [NSLocalizedDescriptionKey: "The request timed out."])
+        let eReset = NSError(domain: NSPOSIXErrorDomain, code: 54, userInfo: [NSLocalizedDescriptionKey: "Connection reset by peer"])
+        let eRefused = NSError(domain: NSURLErrorDomain, code: -1004, userInfo: [NSLocalizedDescriptionKey: "Could not connect to the server."])
+        let eInUse = NSError(domain: NSPOSIXErrorDomain, code: 48, userInfo: [NSLocalizedDescriptionKey: "Address already in use"])
+        guard friendlyNetworkError(eTimeout).contains("连接超时"),
+              friendlyNetworkError(eReset).contains("对方中断了连接"),
+              friendlyNetworkError(eRefused).contains("对方未开启共享服务"),
+              friendlyNetworkError(eInUse).contains("服务端口被占用") else {
+            fputs("FAIL: friendlyNetworkError mapping\n", stderr); exit(1)
+        }
+
+        print("SELF-TEST PASS: h264_hw_keyframe=true, ws_rfc6455=ok, ping_cap=ok, smart_parse=ok, peer_sanitize=ok, clash_merge=ok, launch_plist=ok, modifier_sync=ok, trust_pair=ok, friendly_err=ok, res_720p=\(tw)x\(th), clipboard_proto=ok")
     }
 }

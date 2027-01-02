@@ -691,14 +691,14 @@ enum WebClientHTML {
             <div class="cardTitle">网络与代理（连不上？点此诊断）</div>
             <div class="sub" style="margin-bottom:10px">
               ${localInfo.hasTunProxy
-                ? `检测到代理 / TUN 网卡${localInfo.detectedProxy && localInfo.detectedProxy !== 'unknown_or_none' ? ` (${escHtml(localInfo.detectedProxy)})` : ''}，建议放行局域网与 100.64.0.0/10`
-                : '若开启了代理软件导致连不上，可一键写入 Clash 直连规则'}
+                ? `检测到代理软件正在接管网络${localInfo.detectedProxy && localInfo.detectedProxy !== 'unknown_or_none' ? ` (${escHtml(localInfo.detectedProxy)})` : ''}，建议放行局域网与异地组网 (Tailscale)`
+                : '若开启了代理软件导致连不上，可点下方按钮一键修复直连'}
             </div>
             <div class="btnRow" style="margin-top:0">
               <button id="btnAutoFixClash" class="btn primary sm">一键配置 Clash 直连</button>
               <button id="btnCopyClashRule" class="btn sm">复制通用直连规则</button>
             </div>
-            <div id="clashFixResult" class="epLabel" style="color:#22c7d8;line-height:1.45;margin-top:8px">${localInfo.clashConfigured ? '✅ 检测到 Clash Verge Merge.yaml 已包含直连分流规则' : ''}</div>
+            <div id="clashFixResult" class="epLabel" style="color:#22c7d8;line-height:1.45;margin-top:8px">${localInfo.clashConfigured ? '✅ 检测到 Clash Verge 已包含直连分流规则' : ''}</div>
             <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
               <button id="btnToggleGeekAddr" class="collapseBtn">${showGeekAddress ? '▾' : '▸'} 查看本机完整连接地址（给极客看）</button>
               ${showGeekAddress ? `
@@ -727,7 +727,7 @@ enum WebClientHTML {
               </div>
               <div class="helpCard">
                 <div class="helpCardTitle">🌐 连不上或画面卡顿怎么办？</div>
-                <div class="helpCardBody">请确认两台电脑在同一局域网或都已登录 Tailscale。若开了梯子/代理导致绕路，点右上角「⚙️ 高级设置 → 一键配置 Clash 直连」即可恢复高速直连。</div>
+                <div class="helpCardBody">请确认两台电脑在同一局域网或都已开启异地组网 (Tailscale)。如果开了加速/代理软件导致连不上或绕路，点设置一键修复即可恢复高速直连。</div>
               </div>
               <div class="helpCard">
                 <div class="helpCardTitle">✨ 画面不够清晰或想更省流量？</div>
@@ -1419,5 +1419,6 @@ enum WebClientHTML {
 </script>
 </body>
 </html>
+
 """#
 }

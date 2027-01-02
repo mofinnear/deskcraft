@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRCS=("$ROOT/Sources"/*.swift)
-VERSION="${DESKCRAFT_VERSION:-1.5.1}"
+VERSION="${DESKCRAFT_VERSION:-1.5.2}"
 MODE="install"
 DIST_DIR="$ROOT/dist"
 
